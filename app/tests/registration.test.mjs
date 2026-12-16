@@ -48,7 +48,7 @@ test('HTTP requires login and same-origin writes; sessions, search and profile e
  if(list.farmers.length){
  const f=await (await fetch(base+'/api/farmers/'+list.farmers[0].id,{headers})).json();
  assert(Array.isArray(f.sources));assert(Array.isArray(f.issues));assert(Array.isArray(f.consents));
- assert.equal((await fetch(base+'/api/farmers/'+f.id,{method:'PUT',headers,body:JSON.stringify({...f,revision:'stale'})})).status,409);
+ assert.equal((await fetch(base+'/api/farmers/'+f.id,{method:'PUT',headers,body:JSON.stringify({revision:'stale',full_name:f.full_name,primary_phone:f.primary_phone,registered_by:f.registered_by})})).status,409);
  }
  assert.equal((await fetch(base+'/api/farmers',{method:'POST',headers,body:JSON.stringify({...fixture,primary_phone:''})})).status,400);
  assert.equal((await fetch(base+'/api/does-not-exist',{headers})).status,404);

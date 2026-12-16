@@ -1,4 +1,5 @@
 import pg from 'pg';
+import {sourceDocumentSelect} from './documents.mjs';
 export const pool = new pg.Pool({connectionString:process.env.DATABASE_URL,max:8,connectionTimeoutMillis:5000,statement_timeout:10000});
 export class Problem extends Error {constructor(status,message){super(message);this.status=status;}}
 const fields=['registered_business_name','full_name','national_id','primary_phone','physical_address','village_area','sub_location','location','sub_county','county','kra_pin','registration_date','registered_by','status'];
@@ -56,8 +57,9 @@ export async function updateFarmer(c,id,input){
 export async function detail(id){
  const {rows:[f]}=await pool.query('SELECT *,registration_date::text,updated_at::text AS revision FROM farmers WHERE id=$1',[id]);
  if(!f)throw new Problem(404,'Farmer not found.');
- const children={contacts:'farmer_contacts',payments:'farmer_payment_profiles',consents:'farmer_consents',verifications:'farmer_verifications',sources:'farmer_registration_sources',issues:'farmer_data_issues',audit:'farmer_audit_events'};
- for(const [key,t] of Object.entries(children))f[key]=(await pool.query(`SELECT *${key==='issues'?',updated_at::text AS revision':''} FROM ${t} WHERE farmer_id=$1 ORDER BY ${key==='sources'?'imported_at':'created_at'} DESC,id DESC${key==='audit'?' LIMIT 30':''}`,[id])).rows;
+ const children={contacts:'farmer_contacts',payments:'farmer_payment_profiles',consents:'farmer_consents',verifications:'farmer_verifications',issues:'farmer_data_issues',audit:'farmer_audit_events'};
+ for(const [key,t] of Object.entries(children))f[key]=(await pool.query(`SELECT *${key==='issues'?',updated_at::text AS revision':''} FROM ${t} WHERE farmer_id=$1 ORDER BY created_at DESC,id DESC${key==='audit'?' LIMIT 30':''}`,[id])).rows;
+ f.sources=(await pool.query(`SELECT ${sourceDocumentSelect()} FROM farmer_registration_sources s WHERE s.farmer_id=$1 ORDER BY s.imported_at DESC,s.id DESC`,[id])).rows;
  return f;
 }
 

@@ -12,9 +12,10 @@ The existing CMS runs on one free Render Node web service. Its persistent Postgr
 4. Run `node app/scripts/migrate-hosted.mjs` locally with private `ADMIN_DATABASE_URL` and a freshly generated `APP_DB_PASSWORD`. This verifies the restored migration hashes and configures `satima_app` with existing grants. The app cannot delete farmers or alter audit history.
 5. Deploy `cayaonline/satima-cms` as a **Free** Render web service, either manually or using `render.yaml`. Build command: `npm ci --prefix app --omit=dev --ignore-scripts`. Start command: `node app/scripts/start-hosted.mjs`. Health check: `/health`. Choose Frankfurt and disable automatic deploys.
 6. Configure only `CMS_PASSWORD`, `NODE_VERSION=24.21.0` and `DATABASE_URL` on Render. The database URL must use the restricted `satima_app` role, database `satima_cms`, and `sslmode=verify-full`. Use Neon's direct endpoint. Keep the schema-owner connection on the Mac; Render does not need it. `CMS_PASSWORD` is a new cloud login password, different from the Mac's password.
-7. Wait for Render to report **Live**. Its displayed HTTPS URL is the link to share with trusted operators. Verify login, 22 actual registrations plus 5 separate demo records, customer-ID uniqueness, searching and authorized edits.
+7. Before the first hosted deploy, attach the private registration PDFs to the restored database with `node app/scripts/attach-registration-documents.mjs data/private` using the schema-owner connection. Confirm the script reports the expected document count without printing source data.
+8. Wait for Render to report **Live**. Its displayed HTTPS URL is the link to share with trusted operators. Verify login, 22 actual registrations plus 5 separate demo records, customer-ID uniqueness, searching, authorized edits and an original-PDF link from a farmer profile.
 
-No seed data runs automatically. A fresh deployment without a private restore has an empty directory. Existing Mac and hosted databases do not synchronize: use the shared service for ongoing work after cutover and retain the Mac database as a backup copy. Back up original PDFs separately.
+No seed data runs automatically. A fresh deployment without a private restore has an empty directory. Existing Mac and hosted databases do not synchronize: use the shared service for ongoing work after cutover and retain the Mac database as a backup copy. Original PDFs are stored as protected database attachments, not in GitHub or a public Render path; keep the private source files separately for recovery.
 
 ## Free-plan behavior
 

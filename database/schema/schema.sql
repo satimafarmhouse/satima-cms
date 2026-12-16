@@ -38,13 +38,19 @@ CREATE TYPE public.farmer_status AS ENUM (
 CREATE FUNCTION public.audit_farmer_change() RETURNS trigger
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public'
-    AS $$
-DECLARE fid uuid;
+AS $$
+DECLARE fid uuid; before_value jsonb; after_value jsonb;
 BEGIN
  IF TG_TABLE_NAME = 'farmers' THEN fid := NEW.id; ELSE fid := NEW.farmer_id; END IF;
+ before_value := CASE WHEN TG_OP='UPDATE' THEN to_jsonb(OLD) ELSE NULL END;
+ after_value := to_jsonb(NEW);
+ IF TG_TABLE_NAME = 'farmer_registration_sources' THEN
+  before_value := before_value-'document_bytes';
+  after_value := after_value-'document_bytes';
+ END IF;
  INSERT INTO public.farmer_audit_events(farmer_id,table_name,operation,actor,before_record,after_record)
  VALUES(fid,TG_TABLE_NAME,TG_OP,coalesce(nullif(current_setting('app.actor',true),''),session_user),
- CASE WHEN TG_OP='UPDATE' THEN to_jsonb(OLD) ELSE NULL END,to_jsonb(NEW));
+ before_value,after_value);
  RETURN NEW;
 END $$;
 
@@ -290,9 +296,16 @@ CREATE TABLE public.farmer_registration_sources (
     last_page integer NOT NULL,
     raw_transcription jsonb NOT NULL,
     imported_at timestamp with time zone DEFAULT now() NOT NULL,
+    document_filename text,
+    document_content_type text DEFAULT 'application/pdf'::text NOT NULL,
+    document_bytes bytea,
+    document_size_bytes integer,
+    document_attached_at timestamp with time zone,
     CONSTRAINT farmer_registration_sources_check CHECK ((last_page >= first_page)),
     CONSTRAINT farmer_registration_sources_document_sha256_check CHECK ((document_sha256 ~ '^[a-f0-9]{64}$'::text)),
-    CONSTRAINT farmer_registration_sources_first_page_check CHECK ((first_page > 0))
+    CONSTRAINT farmer_registration_sources_first_page_check CHECK ((first_page > 0)),
+    CONSTRAINT farmer_registration_sources_content_type_check CHECK ((document_content_type = 'application/pdf'::text)),
+    CONSTRAINT farmer_registration_sources_size_check CHECK ((document_size_bytes IS NULL OR document_size_bytes > 0))
 );
 
 
@@ -621,6 +634,8 @@ CREATE INDEX payments_phone ON public.farmer_payment_profiles USING btree (mpesa
 --
 
 CREATE INDEX sources_farmer ON public.farmer_registration_sources USING btree (farmer_id);
+
+CREATE INDEX sources_document_ready ON public.farmer_registration_sources USING btree (farmer_id) WHERE (document_bytes IS NOT NULL);
 
 
 --

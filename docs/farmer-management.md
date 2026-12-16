@@ -4,7 +4,7 @@ Implemented 9 October 2026 in the existing local project. The app runs at http:/
 
 ## What is available
 
-Password-protected directory, name/Customer ID/phone search, real/demo filters, farmer profiles, registration, master/contact/payment editing, data-cleaning notes with resolution explanations, historical consent and verification evidence, source page references, and recent change history. The directory returns up to 200 matches; search narrows larger sets. Mobile tables scroll horizontally.
+Password-protected directory, name/Customer ID/phone search, real/demo filters, farmer profiles, registration, master/contact/payment editing, data-cleaning notes with resolution explanations, historical consent and verification evidence, source page references, original registration-form viewing, and recent change history. The directory returns up to 200 matches; search narrows larger sets. Mobile tables scroll horizontally.
 
 The API validates text, dates and status; uses parameterized SQL; saves related fields in a transaction; rejects stale edits; maps duplicate identity conflicts to a useful message. Replacing payment details retires the existing profile and creates an unverified replacement. Changing the primary phone clears its normalized value. Existing consent/verification evidence is never overwritten by a profile edit.
 
@@ -26,11 +26,17 @@ The field list on paper has no Customer ID; CMS IDs are assigned automatically. 
 
 The original source and private JSON are in `data/private/`. Raw transcription is a provisional reading of handwriting, not OCR-certified truth. The original PDF is authoritative for later review. No signature images were extracted into the database. Staff signatures remain on the PDF; text actor names are retained.
 
+### Original PDF access
+
+Migration 012 stores one database copy per source-document hash. Migration 013 prevents PDF bytes from being duplicated into audit JSON while retaining source metadata. `app/scripts/attach-registration-documents.mjs` scans a private source directory, verifies each PDF by SHA-256, and attaches only hashes already referenced by imported farmer sources. It is idempotent and does not print document contents. The Admin source-evidence panel exposes an `Open original PDF` link only when a matching attachment exists. The endpoint requires the existing authenticated session, checks both farmer and source UUIDs, streams only `application/pdf`, sends `private, no-store` headers, and never includes PDF bytes in farmer JSON responses.
+
+For a hosted deployment, run the migration with the schema-owner connection and run the attachment utility against the private source PDFs before deploying the web service. PDFs are deliberately not committed to GitHub or served from a public path. The current CMS still uses its existing shared operator password; individual Admin/Operations roles remain a separate authorization change.
+
 ## New database objects
 
 Migration 007 makes consent and verification booleans nullable and adds explicit TRUE checks so unknown declarations cannot satisfy confirmed consent. Existing false values remain unchanged. It adds:
 
-- `farmer_registration_sources`: UUID, farmer FK, document name/hash, first/last page, raw JSON transcription and import timestamp. Unique hash/first page and farmer index. App has SELECT/INSERT only.
+- `farmer_registration_sources`: UUID, farmer FK, document name/hash, first/last page, raw JSON transcription and import timestamp, plus an optional PDF attachment, filename, size and attachment timestamp. Unique hash/first page and farmer index. App has SELECT/INSERT only; the attachment utility uses an owner connection to add files.
 - `farmer_data_issues`: UUID, farmer FK, field, description, review/high severity, open/resolved status, resolution note/time and timestamps. Resolution requires a note/time. Indexed by farmer/status.
 - `farmer_audit_events`: identity key, farmer FK, table/action/actor, before/after JSON and timestamp. Trigger-written; app can only SELECT. Contains PII.
 
@@ -51,6 +57,9 @@ Private import (no record values on stdout):
 ```sh
 npm ci --prefix app
 python3 app/scripts/local-env.py node app/scripts/import-forms.mjs data/private/initial-forms.json
+
+# Run with schema-owner PostgreSQL environment, never the restricted web role.
+node app/scripts/attach-registration-documents.mjs data/private
 ```
 
 Run only a reviewed private input file whose `document_path` exists and matches its hash. It contains personal data and is not a seed fixture.

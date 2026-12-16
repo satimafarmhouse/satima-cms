@@ -8,7 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 const docker=process.env.DOCKER||'/Applications/Docker.app/Contents/Resources/bin/docker';
 const name='satima-hosting-test-'+randomBytes(4).toString('hex');
 const secret=randomBytes(24).toString('hex'),appSecret=randomBytes(24).toString('hex'),cmsSecret=randomBytes(24).toString('hex');
-let server,localServer,db;
+let server,localServer,db,sourceAdmin;
 function run(args,options={}){const r=spawnSync(docker,args,{encoding:'utf8',...options});if(r.status!==0)throw new Error('Docker test command failed');return r.stdout.trim();}
 function migration(env){const r=spawnSync(process.execPath,['app/scripts/migrate-hosted.mjs'],{env,encoding:'utf8'});assert.equal(r.status,0,r.stdout+r.stderr);}
 try{
@@ -37,7 +37,13 @@ try{
  const headers={Origin:'https://satima.example',Cookie:login.headers.get('set-cookie').split(';')[0],'Content-Type':'application/json'};
  const created=await request('/api/farmers',{method:'POST',headers,body:JSON.stringify({full_name:'HOSTED TEST ONLY',primary_phone:'TEST-PHONE-SEARCH',registered_by:'TEST',village_area:'TEST VILLAGE',county:'TEST COUNTY',location:'TEST LOCATION',sub_location:'TEST SUBLOCATION',sub_county:'TEST SUBCOUNTY',physical_address:'TEST ADDRESS'})});
  assert.equal(created.status,201);const farmer=await created.json();
+ sourceAdmin=new pg.Client({connectionString:`postgresql://satima_admin:${secret}@127.0.0.1:${port}/satima_cms`});await sourceAdmin.connect();
+ const source=(await sourceAdmin.query(`INSERT INTO farmer_registration_sources(farmer_id,document_name,document_sha256,first_page,last_page,raw_transcription,document_filename,document_content_type,document_bytes,document_size_bytes,document_attached_at)
+   VALUES($1,'HOSTED TEST SOURCE','${'ab'.repeat(32)}',1,1,'{}','hosted-test.pdf','application/pdf',decode('255044462d312e37','hex'),8,now()) RETURNING id`,[farmer.id])).rows[0];
+ const pdf=await request(`/api/farmers/${farmer.id}/sources/${source.id}/document`,{headers});assert.equal(pdf.status,200);assert.equal(pdf.headers.get('content-type'),'application/pdf');assert.match(pdf.headers.get('content-disposition'),/inline; filename="hosted-test\.pdf"/);assert.equal(Buffer.from(await pdf.arrayBuffer()).toString(),'%PDF-1.7');
+ assert.equal((await request(`/api/farmers/${farmer.id}/sources/${'00000000-0000-4000-8000-000000000001'}/document`,{headers})).status,404);
  let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
+ assert.equal(detail.sources.length,1);assert.equal(detail.sources[0].document_available,true);assert.equal('document_bytes' in detail.sources[0],false);
  assert.equal((await request('/api/farmers/'+farmer.id,{method:'PUT',headers,body:JSON.stringify({...detail,full_name:'HOSTED UPDATED'})})).status,200);
  const results=await (await request('/api/farmers?q=HOSTED%20UPDATED',{headers})).json();assert.equal(results.stats.total,1);
  detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
@@ -73,6 +79,7 @@ try{
 }finally{
  if(localServer){localServer.kill('SIGTERM');await new Promise(resolve=>localServer.once('exit',resolve));}
  if(server){server.kill('SIGTERM');await new Promise(resolve=>server.once('exit',resolve));}
+ if(sourceAdmin)await sourceAdmin.end();
  if(db)await db.end();
  spawnSync(docker,['rm','-f','-v',name],{stdio:'ignore'});
 }

@@ -1,15 +1,17 @@
 import {SessionStore,LoginLimiter} from './security.mjs';
 import {listFarmers} from './directory.mjs';
+import {listCustomers,customerDetail,saveCustomer} from './customers.mjs';
 import http from 'node:http';
 import {requestPolicy} from './hosting.mjs';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {pool,Problem,text,transaction,createFarmer,updateFarmer,detail} from './store.mjs';
+import {documentResponseHeaders} from './documents.mjs';
 if(!process.env.CMS_PASSWORD||process.env.CMS_PASSWORD.length<16)throw new Error('CMS_PASSWORD must be at least 16 characters.');
 const ttl=8*3600*1000,sessions=new SessionStore({ttl}),attempts=new LoginLimiter();
 const hash=s=>createHash('sha256').update(s).digest();
 const policy=requestPolicy(),port=policy.port,secureCookie=policy.secure?'; Secure':'';
-const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/style.css':['style.css','text/css']};
+const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/customers.js':['customers.js','text/javascript'],'/style.css':['style.css','text/css']};
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 function send(res,status,data){res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data));}
 async function body(req){let data='';for await(const b of req){data+=b;if(data.length>40000)throw new Problem(413,'Request too large.');}try{const value=JSON.parse(data);if(!value||typeof value!=='object'||Array.isArray(value))throw new Error();return value;}catch{throw new Problem(400,'Invalid JSON.');}}
@@ -38,6 +40,26 @@ const server=http.createServer(async(req,res)=>{
  if(path==='/api/session'&&req.method==='GET')return send(res,200,{operator:'Operations team'});
  if(path==='/api/logout'&&req.method==='POST'){sessions.revoke(token);res.setHeader('Set-Cookie',`satima_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookie}`);return send(res,200,{ok:true});}
  if(path==='/api/farmers'&&req.method==='GET')return send(res,200,await listFarmers(pool,url.searchParams));
+ if(path==='/api/customers'&&req.method==='GET')return send(res,200,await listCustomers(pool,url.searchParams));
+ if(path==='/api/customers'&&req.method==='POST'){const b=await body(req);return send(res,201,await transaction(c=>saveCustomer(c,null,b),'Operations team'));}
+ const sourceDocument=path.match(/^\/api\/farmers\/([^/]+)\/sources\/([^/]+)\/document$/);
+ if(sourceDocument&&req.method==='GET'){
+  if(!uuid.test(sourceDocument[1])||!uuid.test(sourceDocument[2]))throw new Problem(400,'Invalid document identifier.');
+  const {rows:[source]}=await pool.query(`SELECT d.document_bytes,d.document_filename,octet_length(d.document_bytes)::int AS size
+   FROM farmer_registration_sources s
+   LEFT JOIN LATERAL (SELECT document_bytes,document_filename FROM farmer_registration_sources
+     WHERE document_sha256=s.document_sha256 AND document_bytes IS NOT NULL ORDER BY id LIMIT 1) d ON true
+   WHERE s.id=$1 AND s.farmer_id=$2`,[sourceDocument[2],sourceDocument[1]]);
+  if(!source||!source.document_bytes)throw new Problem(404,'Original registration form is not attached.');
+  res.writeHead(200,documentResponseHeaders(source.document_filename,source.size));
+  return res.end(source.document_bytes);
+ }
+ const cm=path.match(/^\/api\/customers\/([^/]+)$/);
+ if(cm){
+ if(!uuid.test(cm[1]))throw new Problem(400,'Invalid customer identifier.');
+ if(req.method==='GET')return send(res,200,await customerDetail(pool,cm[1]));
+ if(req.method==='PUT'){const b=await body(req);return send(res,200,await transaction(c=>saveCustomer(c,cm[1],b),'Operations team'));}
+ }
  if(path==='/api/farmers'&&req.method==='POST'){const b=await body(req);const f=await transaction(c=>createFarmer(c,b));return send(res,201,{id:f.id,customer_id:f.customer_id});}
  const m=path.match(/^\/api\/farmers\/([^/]+)(?:\/(issues))?$/);
  if(m){if(!uuid.test(m[1]))throw new Problem(400,'Invalid farmer identifier.');
