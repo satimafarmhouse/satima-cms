@@ -241,7 +241,7 @@ const server=http.createServer(async(req,res)=>{
   const viewerPdf=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents\/([^/]+)\/pdf$/);
   if(viewerPdf){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');if(url.searchParams.has('download'))throw new Problem(403,'Downloads require administrator access.');return sendPdf(res,await protectedPdf({farmerId:viewerPdf[1],entryId:viewerPdf[2],viewer:true}));}
   const registrationDetail=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration$/);
-  if(registrationDetail){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');if(!uuid.test(registrationDetail[1]))throw new Problem(400,'Invalid farmer identifier.');return send(res,200,await operationsFarmerRegistrationDetail(pool,registrationDetail[1],registrationViewerUsername));}
+  if(registrationDetail){if(!uuid.test(registrationDetail[1]))throw new Problem(400,'Invalid farmer identifier.');return send(res,200,await operationsFarmerRegistrationDetail(pool,registrationDetail[1],viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,viewer.role==='registration_viewer'));}
   const viewerPhoto=path.match(/^\/api\/operations\/farmers\/([^/]+)\/photo$/);
   if(viewerPhoto){if(!uuid.test(viewerPhoto[1]))throw new Problem(400,'Invalid farmer identifier.');return sendPhotograph(res,await readPhotograph(pool,viewerPhoto[1],true));}
   const viewerFarmer=path.match(/^\/api\/operations\/farmers\/([^/]+)$/);
