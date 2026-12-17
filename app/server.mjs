@@ -222,7 +222,7 @@ const server=http.createServer(async(req,res)=>{
   }
   if(await milkRoutes(req,res,path,url,'/api/operations/milk-collections',viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,'Operations'))return;
   if(await operationalRoutes(req,res,path,url,'/api/operations/milk-processing',viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,'Operations'))return;
-  if(path==='/api/operations/kra-verification'&&req.method==='GET')return send(res,200,await listKra(pool,url.searchParams));
+  if(path==='/api/operations/kra-verification')throw new Problem(403,'KRA verification is available in the Administrator Portal only.');
   if(path==='/api/operations/customers'&&req.method==='GET')return send(res,200,await listCustomers(pool,url.searchParams));
   if(path==='/api/operations/distributors'&&req.method==='GET')return send(res,200,await listDistributors(pool,url.searchParams));
   const viewerDistributor=path.match(/^\/api\/operations\/distributors\/([^/]+)$/);
@@ -230,10 +230,7 @@ const server=http.createServer(async(req,res)=>{
   const viewerCustomer=path.match(/^\/api\/operations\/customers\/([^/]+)$/);
   if(viewerCustomer&&req.method==='GET'){if(!uuid.test(viewerCustomer[1]))throw new Problem(400,'Invalid customer identifier.');return send(res,200,await customerDetail(pool,viewerCustomer[1]));}
   const operationsKra=path.match(/^\/api\/operations\/kra-verification\/([^/]+)$/);
-  if(operationsKra){if(!uuid.test(operationsKra[1]))throw new Problem(400,'Invalid farmer identifier.');
-   if(req.method==='GET')return send(res,200,await kraHistory(pool,operationsKra[1]));
-   if(req.method==='POST'){const input=await body(req),actor=viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername;return send(res,201,await transaction(c=>recordKraCheck(c,operationsKra[1],input,actor,'Operations'),actor));}
-  }
+  if(operationsKra)throw new Problem(403,'KRA verification is available in the Administrator Portal only.');
   if(req.method!=='GET')throw new Problem(403,'Operations access is read-only.');
   if(path==='/api/operations/farmers')return send(res,200,await listOperationsFarmers(pool,url.searchParams));
   const viewerDocuments=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents$/);
