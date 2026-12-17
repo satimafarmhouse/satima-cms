@@ -234,9 +234,9 @@ const server=http.createServer(async(req,res)=>{
   if(req.method!=='GET')throw new Problem(403,'Operations access is read-only.');
   if(path==='/api/operations/farmers')return send(res,200,await listOperationsFarmers(pool,url.searchParams));
   const viewerDocuments=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents$/);
-  if(viewerDocuments){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');return send(res,200,await farmerArchiveDocuments(viewerDocuments[1],true));}
+  if(viewerDocuments)throw new Problem(403,'Original registration documents are available in the Administrator Portal only.');
   const viewerPdf=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents\/([^/]+)\/pdf$/);
-  if(viewerPdf){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');if(url.searchParams.has('download'))throw new Problem(403,'Downloads require administrator access.');return sendPdf(res,await protectedPdf({farmerId:viewerPdf[1],entryId:viewerPdf[2],viewer:true}));}
+  if(viewerPdf)throw new Problem(403,'Original registration documents are available in the Administrator Portal only.');
   const registrationDetail=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration$/);
   if(registrationDetail){if(!uuid.test(registrationDetail[1]))throw new Problem(400,'Invalid farmer identifier.');return send(res,200,await operationsFarmerRegistrationDetail(pool,registrationDetail[1],viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,viewer.role==='registration_viewer'));}
   const viewerPhoto=path.match(/^\/api\/operations\/farmers\/([^/]+)\/photo$/);
