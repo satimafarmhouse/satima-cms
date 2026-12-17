@@ -614,15 +614,15 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
   assert.equal((await request(firstDocs+'/'+secondEntry.id+'/pdf',{headers})).status,404,'A farmer URL cannot retrieve another farmer’s document');
   assert.equal((await request('/api/operations/farmers/'+farmer.id+'/registration-documents',{headers:viewerHeaders})).status,403);
   assert.equal((await request(viewerFirstPdf,{headers:viewerHeaders})).status,403);
-  assert.equal((await request(viewerFirstPdf,{headers:elevatedHeaders})).status,200);
+  assert.equal((await request(viewerFirstPdf,{headers:elevatedHeaders})).status,403);
   assert.equal((await request(viewerFirstPdf+'?download=1',{headers:elevatedHeaders})).status,403);
-  assert.equal((await request('/api/operations/farmers/'+secondFarmer.id+'/registration-documents/'+firstEntry.id+'/pdf',{headers:elevatedHeaders})).status,404);
+  assert.equal((await request('/api/operations/farmers/'+secondFarmer.id+'/registration-documents/'+firstEntry.id+'/pdf',{headers:elevatedHeaders})).status,403);
   const isolatedResponse=await request(firstPdfPath,{headers});assert.equal(isolatedResponse.status,200);assert.equal(isolatedResponse.headers.get('x-frame-options'),'SAMEORIGIN');
   assert.equal((await PDFDocument.load(await isolatedResponse.arrayBuffer())).getPageCount(),2);
   assert.equal((await PDFDocument.load(await (await request('/api/archives/BATCH-TEST/original.pdf',{headers})).arrayBuffer())).getPageCount(),4);
   assert.equal((await request('/api/archives/BATCH-TEST/original.pdf',{headers:elevatedHeaders})).status,401);
   assert.equal((await (await request(secondDocs,{headers})).json()).length,1);
-  assert.equal((await testDb.query("SELECT count(*)::int AS count FROM registration_archive_events WHERE batch_id='BATCH-TEST' AND action='view'")).rows[0].count,3);
+  assert.equal((await testDb.query("SELECT count(*)::int AS count FROM registration_archive_events WHERE batch_id='BATCH-TEST' AND action='view'")).rows[0].count,2);
   const revisedPdf=await PDFDocument.create();for(let index=0;index<5;index++)revisedPdf.addPage([400,600]);
   const revisedBytes=Buffer.from(await revisedPdf.save());
   await testDb.query(`INSERT INTO registration_archive_batches(id,name,original_filename,sha256,pdf_data,page_count,expected_farmer_count,uploaded_by,supersedes_batch_id)
@@ -635,7 +635,7 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
   assert.equal(currentDocs.length,1,'Farmer profile shows only the current archive revision');
   assert.equal(currentDocs[0].batch_id,'BATCH-TEST-R2');
   assert.equal((await (await request('/api/archives',{headers})).json()).find(item=>item.id==='BATCH-TEST').superseded,true);
-  assert.equal((await (await request('/api/operations/farmers/'+farmer.id+'/registration-documents',{headers:elevatedHeaders})).json()).length,1);
+  assert.equal((await request('/api/operations/farmers/'+farmer.id+'/registration-documents',{headers:elevatedHeaders})).status,403);
   // Keep the older directory suite's one-farmer fixture intact. This is an isolated test database.
   await testDb.query('DELETE FROM registration_archive_events WHERE entry_id=$1',[secondEntry.id]);
   await testDb.query('DELETE FROM registration_archive_entries WHERE id=$1',[secondEntry.id]);
