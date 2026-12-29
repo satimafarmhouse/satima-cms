@@ -64,5 +64,9 @@ jobs:
           cat "$RUNNER_TEMP/satima-app.log"
           exit 1
       - run: npm test --prefix app
+      - name: Test backup restore in a disposable container
+        run: node app/scripts/test-restore.mjs
+        env:
+          DOCKER: docker
       - name: Check database integrity
         run: psql -U satima_admin -v ON_ERROR_STOP=1 -f database/tests/integrity.sql
