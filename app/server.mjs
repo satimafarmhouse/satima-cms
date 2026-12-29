@@ -191,7 +191,7 @@ const server=http.createServer(async(req,res)=>{
   if(!validPassword||(!elevated&&credentials.username!==viewerUsername))throw new Problem(401,'Incorrect username or password.');
   viewerAttempts.clear(key);
   const token=await viewerSessions.issue(cookieToken(req,'satima_viewer_session'),elevated?'registration_viewer':'viewer');
-  if(!token)throw new Problem(503,'Sign-in capacity reached. Try again shortly.');
+  if(!token)throw new Problem(503,'Sign-in is not available right now. Try again in a minute.');
   res.setHeader('Set-Cookie',`satima_viewer_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl/1000}${secureCookie}`);draftDevice(req,res);
   return send(res,200,{ok:true});
  }
@@ -204,7 +204,7 @@ const server=http.createServer(async(req,res)=>{
  const validPassword=timingSafeEqual(hash(b.password),hash(process.env.CMS_PASSWORD));
  const finance=financeEnabled&&b.username===financeUsername&&await verifyViewerPassword(b.password,financePasswordHash);
  if(!finance&&(b.username!=='admin'||!validPassword))throw new Problem(401,'Incorrect username or password.');
- attempts.clear(key);const token=await sessions.issue(cookieToken(req),finance?'finance':'administrator');if(!token)throw new Problem(503,'Sign-in capacity reached. Try again shortly.');
+ attempts.clear(key);const token=await sessions.issue(cookieToken(req),finance?'finance':'administrator');if(!token)throw new Problem(503,'Sign-in is not available right now. Try again in a minute.');
  res.setHeader('Set-Cookie',`satima_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl/1000}${secureCookie}`);draftDevice(req,res);return send(res,200,{ok:true});
  }
  if(path.startsWith('/api/operations/')){

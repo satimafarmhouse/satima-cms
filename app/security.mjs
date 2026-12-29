@@ -32,11 +32,15 @@ export class PersistentSessionStore{
  async issue(previous,role='administrator'){
   const generation=await this.generation(),token=randomBytes(32).toString('hex');
   const client=await this.pool.connect();
-  try{await client.query('BEGIN');if(typeof previous==='string'&&unsignedToken.test(previous))await client.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(previous)]);
+  try{await client.query('BEGIN');
+   // Holds the generation until commit. A process whose passwords were replaced gets no
+   // row, so the sign-in fails instead of returning a session that cannot be used.
+   if(!(await client.query('SELECT 1 FROM auth_credential_state WHERE generation=$1 FOR SHARE',[generation])).rowCount){await client.query('ROLLBACK');return null;}
+   if(typeof previous==='string'&&unsignedToken.test(previous))await client.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(previous)]);
    await client.query('INSERT INTO auth_sessions(token_hash,role,expires_at,credential_generation) VALUES($1,$2,now()+$3::interval,$4)',[tokenHash(token),role,`${this.ttl} milliseconds`,generation]);await client.query('COMMIT');return token;
   }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
  }
- async prune(){await this.pool.query('DELETE FROM auth_sessions WHERE expires_at<=now()');}
+ async prune(){await this.pool.query('DELETE FROM auth_sessions WHERE expires_at<=now() OR credential_generation IS DISTINCT FROM (SELECT generation FROM auth_credential_state)');}
 }
 const unsignedToken=/^[a-f0-9]{64}$/;
 export async function hashViewerPassword(password,salt=randomBytes(16)){

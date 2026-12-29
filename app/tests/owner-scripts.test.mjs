@@ -10,7 +10,7 @@ import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {importFarmerSupply} from '../farmer-supply.mjs';
+import {importFarmerSupply,supplyRelation} from '../farmer-supply.mjs';
 import {PersistentSessionStore,credentialFingerprint} from '../security.mjs';
 import {dailyReportsRoutes} from '../daily-reports.mjs';
 
@@ -128,9 +128,10 @@ test('a blank cell erases a recorded quantity only when that row is confirmed',o
  await assert.rejects(supply('clear-2',blank,{revisionReason,confirmedClears:['4@2026-09-03','9@2026-09-03']}),/do not erase/);assert.equal(await value(),16);
  await supply('clear-2',blank,{revisionReason,confirmedClears:['4@2026-09-03']});assert.equal(await value(),null);
 });
+const start=async password=>new PersistentSessionStore({query:(...args)=>db.query(...args),connect:async()=>({query:(...args)=>db.query(...args),release(){}})},{fingerprint:await credentialFingerprint([password,'operations'])});
+// The query used by releases before migration 048.
+const earlierRelease=token=>db.query('SELECT role FROM auth_sessions WHERE token_hash=$1 AND expires_at>now()',[hash(token)]).then(r=>r.rowCount);
 test('restoring an earlier password does not revive its sessions',options,async()=>{
- const pool={query:(...args)=>db.query(...args),connect:async()=>({query:(...args)=>db.query(...args),release(){}})};
- const start=async password=>new PersistentSessionStore(pool,{fingerprint:await credentialFingerprint([password,'operations'])});
  const first=await start('first-password'),admin=await first.issue(null,'administrator'),viewer=await first.issue(null,'viewer');
  assert.equal(await (await start('first-password')).role(admin),'administrator','A restart with the same passwords keeps sessions');
  const second=await start('second-password');assert.equal(await second.role(admin),null);assert.equal(await second.role(viewer),null);
@@ -154,4 +155,37 @@ test('migration 047 stops on duplicate current rows without changing them',optio
   await db.query('UPDATE farmer_supply_history SET is_current=false WHERE id=$1',[rows[0].history_ids[0]]);
   await db.query(migration);assert.equal((await db.query(check)).rows.length,0);
  }finally{await db.query('ROLLBACK');}
+});
+
+test('a phone match under an unfamiliar name cannot change or claim a farmer record',options,async()=>{
+ const id=await farmer('TEST ALIAS OWNER','0711000050');await supply('alias-1',[supplyRow(2,'TEST ALIAS OWNER','0711000050','2026-08-01','16')]);
+ await assert.rejects(supply('alias-2',[supplyRow(2,'TEST SOMEONE ELSE','0711000050','2026-08-01','25')],{revisionReason:'Generic correction'}),/conflicting source row/);
+ assert.deepEqual((await db.query("SELECT farmer_id,quantity_liters::float8 AS liters FROM farmer_supply_history WHERE is_current AND supply_date='2026-08-01'")).rows,[{farmer_id:id,liters:16}]);
+ const [other]=(await supply('alias-3',[supplyRow(2,'TEST SOMEONE ELSE','0711000050','2026-08-02','25')],{mode:'preview'})).planned;assert.equal(other.match_status,'review');assert.equal(other.farmer_id,null);
+ // A spelling already linked to this farmer keeps working.
+ await db.query("UPDATE farmers SET full_name='TEST ALIAS RENAMED' WHERE id=$1",[id]);
+ const [known]=(await supply('alias-4',[supplyRow(2,'TEST ALIAS OWNER','0711000050','2026-08-02','25')],{mode:'preview'})).planned;assert.equal(known.farmer_id,id);
+});
+test('rows inside one file follow the same identity rule as stored history',options,async()=>{
+ const pairs=[[['TEST UNLINKED','0711000060'],['TEST UNLINKED','']],[['TEST UNLINKED',''],['TEST UNLINKED','0711000060']],[['TEST UNLINKED',''],['test  unlinked','']],[['TEST UNLINKED','0711000060'],['TEST OTHER NAME','0711000060']]];
+ for(const [n,[first,second]] of pairs.entries()){
+  const file=[supplyRow(2,...first,'2026-08-03','5'),supplyRow(3,...second,'2026-08-03','6')];
+  await assert.rejects(supply('pair-'+n,file),/1 conflicting source row/,JSON.stringify(file));
+ }
+ assert.equal((await supply('pair-ok',[supplyRow(2,'TEST UNLINKED','0711000060','2026-08-03','5'),supplyRow(3,'TEST UNLINKED','0711000061','2026-08-03','6')])).inserted,2);
+ // Order never changes the answer.
+ const values=[null,'x','y'],entries=values.flatMap(farmer_id=>values.flatMap(normalized_phone=>['A','B'].map(source_name=>({farmer_id,normalized_phone,source_name}))));
+ for(const a of entries)for(const b of entries)assert.equal(supplyRelation(a,b),supplyRelation(b,a));
+});
+test('superseded sessions are removed and a superseded process cannot sign anyone in',options,async()=>{
+ const before=randomBytes(32).toString('hex');await db.query("INSERT INTO auth_sessions(token_hash,role,expires_at) VALUES($1,'administrator',now()+interval '1 day')",[hash(before)]);
+ const old=await start('old-password'),token=await old.issue(null,'administrator');assert.equal(await earlierRelease(before),0);assert.equal(await earlierRelease(token),1);
+ const next=await start('next-password');await next.generation();assert.equal(await earlierRelease(token),0,'An earlier release cannot accept it either');
+ assert.equal(await old.issue(null,'administrator'),null);assert.equal((await db.query('SELECT count(*)::int AS n FROM auth_sessions')).rows[0].n,0);
+ const current=await next.issue(null,'administrator');assert.equal(await next.role(current),'administrator');
+ // Rollback: a session from the earlier release and a current one are both removed.
+ await db.query("INSERT INTO auth_sessions(token_hash,role,expires_at) VALUES($1,'viewer',now()+interval '1 day')",[hash(before)]);
+ assert.notEqual(run('revoke-sessions.mjs').status,0);assert.equal(await earlierRelease(current),1);
+ const result=run('revoke-sessions.mjs','--confirm');assert.equal(result.status,0,result.stderr);assert.deepEqual(JSON.parse(result.stdout),{sessions_removed:2});
+ for(const value of [before,current])assert.equal(await earlierRelease(value),0);
 });

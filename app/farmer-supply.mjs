@@ -39,6 +39,16 @@ const normName=value=>String(value||'').trim().replace(/\s+/g,' ').toLowerCase()
 const phonesConflict=(a,b)=>Boolean(a&&b&&a!==b);
 const group=(items,key)=>{const map=new Map();for(const item of items){const k=key(item);if(!k)continue;if(!map.has(k))map.set(k,[]);map.get(k).push(item);}return map;};
 
+// How two entries for the same date relate. The same rule applies to stored history and
+// to rows inside one file. Anything a shared phone alone would decide is ambiguous.
+export function supplyRelation(a,b){
+ if(a.farmer_id&&a.farmer_id===b.farmer_id)return 'same';
+ const samePhone=Boolean(a.normalized_phone&&a.normalized_phone===b.normalized_phone);
+ if(a.farmer_id&&b.farmer_id)return samePhone?'ambiguous':'different';
+ if(normName(a.source_name)===normName(b.source_name))return phonesConflict(a.normalized_phone,b.normalized_phone)?'different':'same';
+ return samePhone?'ambiguous':'different';
+}
+
 // Row numbers only describe a position in one file. A supply record is identified
 // by the person and the supply date, so another month or another file can never
 // retire history it does not contain.
@@ -48,34 +58,36 @@ export async function planFarmerSupply(db,rows){
  const byPhone=group(farmers,f=>f.phone),byName=group(farmers,f=>normName(f.full_name));
  const {rows:current}=await db.query(`SELECT id,farmer_id,source_row,source_name,source_phone,normalized_phone,source_category,supply_date::text AS supply_date,
   quantity_liters::text AS quantity_liters,original_value,match_status,revision FROM farmer_supply_history WHERE is_current AND supply_date=ANY($1::date[])`,[[...new Set(rows.map(r=>r.supply_date))]]);
- const byDate=group(current,r=>r.supply_date),claimed=new Map();
+ // Spellings already linked to a farmer in stored history stay trusted.
+ const {rows:linked}=await db.query('SELECT DISTINCT farmer_id,source_name FROM farmer_supply_history WHERE is_current AND farmer_id IS NOT NULL');
+ const aliases=new Set(linked.map(r=>r.farmer_id+'|'+normName(r.source_name)));
+ const byDate=group(current,r=>r.supply_date),seen=new Map();
  return rows.map(r=>{
-  const phone=normalizePhone(r.source_phone),phoneMatches=phone?byPhone.get(phone)||[]:[],nameMatches=byName.get(normName(r.source_name))||[];
-  // Phones get reassigned: when the name points to somebody else, neither match is safe.
-  const disputed=phoneMatches.length===1&&normName(phoneMatches[0].full_name)!==normName(r.source_name)&&nameMatches.length>0;
-  let match=phoneMatches.length===1&&!disputed?phoneMatches[0]:null,review=phoneMatches.length>1||disputed;
-  if(!phoneMatches.length){
-   // A shared name with a different valid phone may be a different person.
-   if(nameMatches.length===1&&!phonesConflict(phone,nameMatches[0].phone))match=nameMatches[0];
-   else review=nameMatches.length>0;
-  }
-  const planned={...r,normalized_phone:phone,farmer_id:match?.id||null,match_status:match?'matched':review?'review':'unmatched',old:null,reason:null};
-  const sameFarmer=o=>Boolean(planned.farmer_id&&o.farmer_id===planned.farmer_id),differentFarmer=o=>Boolean(planned.farmer_id&&o.farmer_id&&o.farmer_id!==planned.farmer_id),sameName=o=>normName(o.source_name)===normName(r.source_name);
-  const sameDay=byDate.get(r.supply_date)||[];
-  // A shared phone alone never proves two records are the same person.
-  if(sameDay.some(o=>phone&&o.normalized_phone===phone&&!sameFarmer(o)&&(differentFarmer(o)||!sameName(o))))return {...planned,action:'conflict',reason:'This phone is already recorded for a different person on this date.'};
-  const olds=sameDay.filter(o=>sameFarmer(o)||!differentFarmer(o)&&sameName(o)&&!phonesConflict(phone,o.normalized_phone));
-  if(olds.length>1)return {...planned,action:'conflict',reason:'Several current records could be this supply entry.'};
-  const old=olds[0]||null;
+  const name=normName(r.source_name),phone=normalizePhone(r.source_phone),phoneMatches=phone?byPhone.get(phone)||[]:[],nameMatches=byName.get(name)||[];
+  let match=null;
+  if(phoneMatches.length===1){
+   // A phone needs a name that agrees: the directory name, or a spelling already linked
+   // to this farmer that is not another farmer's name. Phones get shared and reassigned.
+   const [farmer]=phoneMatches;
+   if(normName(farmer.full_name)===name||!nameMatches.length&&aliases.has(farmer.id+'|'+name))match=farmer;
+  }else if(!phoneMatches.length&&nameMatches.length===1&&!phonesConflict(phone,nameMatches[0].phone))match=nameMatches[0];
+  const planned={...r,normalized_phone:phone,farmer_id:match?.id||null,match_status:match?'matched':phoneMatches.length||nameMatches.length?'review':'unmatched',old:null,reason:null};
+  const earlier=seen.get(r.supply_date)||[];seen.set(r.supply_date,[...earlier,planned]);
+  const conflict=reason=>({...planned,action:'conflict',reason});
+  const repeated=earlier.find(o=>supplyRelation(planned,o)!=='different');
+  if(repeated)return conflict(`Source row ${repeated.source_row} may already cover this person and date.`);
+  const related=(byDate.get(r.supply_date)||[]).map(old=>({old,relation:supplyRelation(planned,old)})).filter(x=>x.relation!=='different');
+  if(related.some(x=>x.relation==='ambiguous'))return conflict('This phone is already recorded under a different name or farmer on this date.');
+  if(related.length>1)return conflict('Several current records could be this supply entry.');
+  if(!related.length)return {...planned,action:'insert'};
+  const {old}=related[0],uncertain=planned.match_status==='review';
   // An identity already confirmed for this entry is never downgraded by a re-import.
-  if(old?.farmer_id&&!planned.farmer_id){planned.farmer_id=old.farmer_id;planned.match_status=old.match_status;}
-  const keys=[old&&'record:'+old.id,planned.farmer_id&&'farmer:'+planned.farmer_id,phone&&'phone:'+phone,!phone&&!planned.farmer_id&&'name:'+normName(r.source_name)].filter(Boolean).map(k=>k+'|'+r.supply_date);
-  const repeated=keys.map(k=>claimed.get(k)).find(row=>row!==undefined);for(const k of keys)claimed.set(k,r.source_row);
-  if(repeated!==undefined)return {...planned,action:'conflict',reason:`Source row ${repeated} already covers this person and date.`};
-  if(!old)return {...planned,action:'insert'};
+  if(old.farmer_id&&!planned.farmer_id){planned.farmer_id=old.farmer_id;planned.match_status=old.match_status;}
   const quantity=r.quantity_liters===''?null:Number(r.quantity_liters),previous=old.quantity_liters===null?null:Number(old.quantity_liters);
   const same=quantity===previous&&old.farmer_id===planned.farmer_id&&old.match_status===planned.match_status&&old.source_category===r.source_category&&old.normalized_phone===phone&&(old.original_value||null)===(r.original_value||null);
-  return {...planned,old,action:same?'unchanged':'revise',cleared:previous!==null&&quantity===null};
+  if(same)return {...planned,old,action:'unchanged',cleared:false};
+  if(uncertain&&old.farmer_id)return conflict('The name or phone needs review before a linked record can change.');
+  return {...planned,old,action:'revise',cleared:previous!==null&&quantity===null};
  });
 }
 

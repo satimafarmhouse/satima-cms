@@ -19,6 +19,15 @@ END $$;
 CREATE TRIGGER credential_generation BEFORE UPDATE ON auth_credential_state
  FOR EACH ROW EXECUTE FUNCTION advance_credential_generation();
 ALTER TABLE auth_sessions ADD COLUMN credential_generation bigint;
+-- Superseded sessions are removed, not just ignored: a release from before this
+-- migration does not look at generations. Runs whenever the application starts.
+CREATE FUNCTION remove_superseded_sessions() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ DELETE FROM auth_sessions WHERE credential_generation IS DISTINCT FROM NEW.generation;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER superseded_sessions AFTER INSERT OR UPDATE ON auth_credential_state
+ FOR EACH ROW EXECUTE FUNCTION remove_superseded_sessions();
 REVOKE ALL ON auth_credential_state FROM PUBLIC;
 GRANT SELECT,INSERT ON auth_credential_state TO satima_app;
 GRANT UPDATE (fingerprint) ON auth_credential_state TO satima_app;

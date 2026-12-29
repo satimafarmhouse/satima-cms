@@ -60,6 +60,16 @@ The key is separate from the encrypted archives. Keep an additional owner-contro
 
 The pre-migration production backup was restored in a disposable database and every row across all nine original tables plus the Farmer ID sequence was compared. This exercises recovery without creating test records in production.
 
+## Rolling back the application
+
+Releases from before migration 048 do not check credential generations. The database stays migrated, so sessions must be removed before such a release serves traffic:
+
+1. In Render, suspend the web service so no process can create sessions.
+2. Run `node app/scripts/revoke-sessions.mjs --confirm` with the private owner connection. It must report success.
+3. Resume the service on the earlier release, then check that an old browser session is asked to sign in.
+
+Do not skip step 2, even if no password changed. If a deploy that includes a changed password fails and Render keeps the earlier process, restart that service: its sign-ins are refused once newer credentials have been registered.
+
 ## Deployment checks
 
 Run `node app/scripts/test-hosted.mjs`: it creates a disposable database, verifies fresh/repeated migrations and runs all automated suites, including more than 200 registrations, sorting, filters, literal search, activation safeguards, sessions, editing, consent/payment history and role restrictions. Test fixtures never enter the hosted or existing local CMS database.
