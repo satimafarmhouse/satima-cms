@@ -105,6 +105,20 @@ configure() {
 
 db_scalar() { compose exec -T postgres sh -c 'exec psql -X -tA -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "$1"; }
 
+# Roles are per PostgreSQL server, not part of a --no-acl backup: a fresh volume has no satima_app.
+# Later migrations (047+) grant to it, so create it (migration 008, idempotent) before migrating.
+ensure_app_role() {
+  compose exec -T postgres sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < database/migrations/008_application_role.sql
+}
+
+migrate_and_grant() {
+  ensure_app_role
+  bash database/scripts/migrate.sh >/dev/null
+  bash scripts/tailnet/reapply-grants.sh
+  python3 database/scripts/configure-app.py
+}
+
 restore_backup() {
   [[ -n "$backup" && -n "$key" ]] || die 'deploy needs --backup /abs/archive.dump.enc and --key /abs/backup.key'
   [[ -f "$backup" ]] || die "Backup not found: $backup"
@@ -164,9 +178,7 @@ case "$action" in
     configure
     say 'Migrating and rebuilding the app'
     compose up -d --wait postgres
-    bash database/scripts/migrate.sh >/dev/null
-    bash scripts/tailnet/reapply-grants.sh
-    python3 database/scripts/configure-app.py
+    migrate_and_grant
     compose up -d --build --wait app
     serve; smoke; warn_sleep ;;
   deploy)
@@ -184,9 +196,7 @@ case "$action" in
     say 'Restoring the real records from the encrypted backup'
     restore_backup
     say 'Applying any newer migrations and rebuilding app privileges'
-    bash database/scripts/migrate.sh >/dev/null
-    bash scripts/tailnet/reapply-grants.sh
-    python3 database/scripts/configure-app.py
+    migrate_and_grant
     echo "Farmers restored: $(db_scalar 'SELECT count(*) FROM farmers')"
     say "Building and starting the app (127.0.0.1:$APP_PORT only)"
     compose up -d --build --wait app
