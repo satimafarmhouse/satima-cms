@@ -5,12 +5,14 @@
 // In the file, set "decision" to "same" or "different" for each entry. Approve records only
 // "same"; revoke withdraws approval for "different". Supply history is never changed here.
 // Each decision applies only to the evidence and approval history that was listed, so a
-// file works once: after any change, create a new list and review it again.
+// file works once: after any change, create a new list and review it again. Edit only
+// "decision"; a decided entry is refused if anything else in it differs from the current list.
 // Every active approval is listed, even with no current records behind it ("records": 0),
 // because the importer still uses it until it is revoked.
 // The file contains personal data: keep it outside the repository.
 import pg from 'pg';
 import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {readFile,writeFile} from 'node:fs/promises';
 import {normName,normalizePhone} from '../farmer-supply.mjs';
 const [mode,path,flag]=process.argv.slice(2),reviewer=flag?.match(/^--reviewer=(.+)$/)?.[1].trim();
@@ -58,6 +60,10 @@ try{
   const current=new Map((await currentEntries()).map(e=>[keyOf(e.farmer_id,e.source_name),e]));
   const stale=decided.filter(e=>{const entry=current.get(keyOf(e.farmer_id,e.source_name));return !entry||typeof e.review_state!=='string'||e.review_state!==entry.review_state;});
   if(stale.length)throw new Error(`${stale.length} decision(s) are not in the current review list, or are out of date because the record or its approval changed after this list was created. Create a new list and review it again.`);
+  // The token proves the database is unchanged; this proves the reviewer's copy still shows it.
+  const shown=e=>{const {decision,...evidence}=JSON.parse(JSON.stringify(e));return evidence;};
+  const edited=decided.filter(e=>!isDeepStrictEqual(shown(e),shown(current.get(keyOf(e.farmer_id,e.source_name)))));
+  if(edited.length)throw new Error(`${edited.length} decision(s) have edited evidence. Only "decision" may be changed. Create a new list and review it again.`);
   for(const e of decided){
    const values=[e.farmer_id,normName(e.source_name),reviewer];
    const result=mode==='approve'?await db.query('INSERT INTO farmer_supply_name_aliases(farmer_id,name_key,verified_by,source_name) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[...values,e.source_name])

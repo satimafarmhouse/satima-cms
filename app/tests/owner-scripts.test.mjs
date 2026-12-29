@@ -242,6 +242,32 @@ test('a name decision needs a current list entry with its review token',options,
   const result=run('review-supply-names.mjs',mode,'token-case.json','--reviewer=Test Reviewer');assert.notEqual(result.status,0,`${mode}: ${label}`);assert.match(result.stderr,/not in the current review list/);assert.equal(await count(),0,`${mode}: ${label}`);
  }
 });
+test('a name decision is refused when the evidence in the file was edited',options,async()=>{
+ const phone='0711000077',id=await farmer('TEST EDITED OWNER',phone);
+ await legacyLink(id,'TEST EDITED OTHER',phone,'2026-07-09',4);await legacyLink(id,'TEST EDITED OTHER','0711000078','2026-07-11',4);
+ await legacyLink(id,'TEST EDITED SECOND',phone,'2026-07-12',4);
+ const active=async()=>(await db.query('SELECT count(*)::int AS n FROM farmer_supply_name_aliases WHERE farmer_id=$1 AND revoked_at IS NULL',[id])).rows[0].n;
+ const list=async file=>{const listed=run('review-supply-names.mjs','list',file);assert.equal(listed.status,0,listed.stderr);const entries=JSON.parse(await readFile(join(dir,file),'utf8')).entries.filter(e=>e.farmer_id===id);return ['TEST EDITED OTHER','TEST EDITED SECOND'].map(n=>entries.find(e=>e.source_name===n));};
+ const submit=async(mode,entries)=>{await writeFile(join(dir,'edited-case.json'),JSON.stringify({entries}));return run('review-supply-names.mjs',mode,'edited-case.json','--reviewer=Test Reviewer');};
+ const refusesEdits=async(mode,decision,entry,second,expected)=>{
+  const evidence=entry.phone_evidence,cases={
+   'phones made to agree':{...entry,phone_evidence:{...evidence,same_as_directory:2,different_from_directory:0,mixed:false,source_phones:[evidence.source_phones[0]]}},
+   'nested field removed':{...entry,phone_evidence:{...evidence,mixed:undefined}},'extra field':{...entry,note:'checked'},'spelling':{...entry,source_name:'test edited  other'}};
+  // Every listed field is covered, including any added later.
+  for(const key of Object.keys(entry))if(!['decision','farmer_id','source_name','review_state'].includes(key)){cases['changed '+key]={...entry,[key]:'edited'};cases['removed '+key]={...entry,[key]:undefined};}
+  for(const [label,value] of Object.entries(cases)){
+   // An untouched decision in the same file must not be saved either.
+   const result=await submit(mode,[{...second,decision},{...value,decision}]);assert.notEqual(result.status,0,`${mode}: ${label}`);assert.match(result.stderr,/edited evidence/,`${mode}: ${label}`);assert.equal(await active(),expected,`${mode}: ${label}`);
+  }
+ };
+ const [entry,second]=await list('edited-1.json');assert.equal(entry.phone_evidence.mixed,true);
+ await refusesEdits('approve','same',entry,second,0);
+ // Reordered fields are the same evidence; only the decision differs.
+ const reordered=Object.fromEntries(Object.entries({...entry,decision:'same'}).reverse());
+ const approved=await submit('approve',[reordered,{...second,decision:'same'}]);assert.equal(approved.status,0,approved.stderr);assert.equal(await active(),2);
+ const [approvedEntry,approvedSecond]=await list('edited-2.json');await refusesEdits('revoke','different',approvedEntry,approvedSecond,2);
+ const revoked=await submit('revoke',[{...approvedEntry,decision:'different'}]);assert.equal(revoked.status,0,revoked.stderr);assert.equal(await active(),1);
+});
 test('an active approval stays listed and revocable without current records',options,async()=>{
  const phone='0711000076',other='TEST ORPHAN OTHER',id=await farmer('TEST ORPHAN OWNER',phone);await legacyLink(id,other,phone,'2026-07-06',4);
  const list=async(file,decision='')=>{
