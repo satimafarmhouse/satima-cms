@@ -60,6 +60,10 @@ The key is separate from the encrypted archives. Keep an additional owner-contro
 
 The pre-migration production backup was restored in a disposable database and every row across all nine original tables plus the Farmer ID sequence was compared. This exercises recovery without creating test records in production.
 
+## Supply names that differ from the directory
+
+An import links a phone match only when the name is the farmer's directory name or an approved spelling. Links made by earlier imports are not treated as proof. Before the next import, list the differences with `node app/scripts/review-supply-names.mjs list /private/names.json`, have someone who knows the farmers set each decision, then run `approve` with `--reviewer`. Unapproved names stay unlinked and marked for review. Entries marked "different" are existing links that may be wrong; correct them separately with the owner.
+
 ## Rolling back the application
 
 Releases from before migration 048 do not check credential generations. The database stays migrated, so sessions must be removed before such a release serves traffic:

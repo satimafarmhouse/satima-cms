@@ -162,9 +162,6 @@ test('a phone match under an unfamiliar name cannot change or claim a farmer rec
  await assert.rejects(supply('alias-2',[supplyRow(2,'TEST SOMEONE ELSE','0711000050','2026-08-01','25')],{revisionReason:'Generic correction'}),/conflicting source row/);
  assert.deepEqual((await db.query("SELECT farmer_id,quantity_liters::float8 AS liters FROM farmer_supply_history WHERE is_current AND supply_date='2026-08-01'")).rows,[{farmer_id:id,liters:16}]);
  const [other]=(await supply('alias-3',[supplyRow(2,'TEST SOMEONE ELSE','0711000050','2026-08-02','25')],{mode:'preview'})).planned;assert.equal(other.match_status,'review');assert.equal(other.farmer_id,null);
- // A spelling already linked to this farmer keeps working.
- await db.query("UPDATE farmers SET full_name='TEST ALIAS RENAMED' WHERE id=$1",[id]);
- const [known]=(await supply('alias-4',[supplyRow(2,'TEST ALIAS OWNER','0711000050','2026-08-02','25')],{mode:'preview'})).planned;assert.equal(known.farmer_id,id);
 });
 test('rows inside one file follow the same identity rule as stored history',options,async()=>{
  const pairs=[[['TEST UNLINKED','0711000060'],['TEST UNLINKED','']],[['TEST UNLINKED',''],['TEST UNLINKED','0711000060']],[['TEST UNLINKED',''],['test  unlinked','']],[['TEST UNLINKED','0711000060'],['TEST OTHER NAME','0711000060']]];
@@ -188,4 +185,38 @@ test('superseded sessions are removed and a superseded process cannot sign anyon
  assert.notEqual(run('revoke-sessions.mjs').status,0);assert.equal(await earlierRelease(current),1);
  const result=run('revoke-sessions.mjs','--confirm');assert.equal(result.status,0,result.stderr);assert.deepEqual(JSON.parse(result.stdout),{sessions_removed:2});
  for(const value of [before,current])assert.equal(await earlierRelease(value),0);
+});
+
+// Reproduces what the importer released before migration 047 stored for a phone-only match.
+const legacyLink=async(farmer_id,name,phone,day,liters,row=2)=>{
+ const {rows:[batch]}=await db.query("INSERT INTO farmer_supply_import_batches(source_filename,source_sha256,normalized_sha256,source_worksheet,actor,record_count) VALUES('legacy',$1,$1,'Table 1','t',1) RETURNING id",[hash('legacy'+name+day)]);
+ await db.query("INSERT INTO farmer_supply_history(import_batch_id,farmer_id,source_row,source_name,source_phone,normalized_phone,source_category,supply_date,quantity_liters,match_status) VALUES($1,$2,$3,$4,$5,'+254'||right($5,9),'Others',$6,$7,'matched')",[batch.id,farmer_id,row,name,phone,day,liters]);
+};
+test('links left by the earlier importer are not proof that a name belongs to a farmer',options,async()=>{
+ const phone='0711000070',id=await farmer('TEST LEGACY OWNER',phone),revisionReason='Generic correction';
+ await legacyLink(id,'TEST LEGACY OTHER',phone,'2026-07-01',8);await legacyLink(id,'TEST LEGACY OWNER',phone,'2026-07-02',16);
+ const day=async date=>(await db.query('SELECT quantity_liters::float8 AS liters FROM farmer_supply_history WHERE is_current AND farmer_id=$1 AND supply_date=$2',[id,date])).rows.map(r=>r.liters);
+ // The other name cannot change the owner's record, or its own unverified link, with or without a phone.
+ for(const [key,row] of Object.entries({owner:supplyRow(2,'TEST LEGACY OTHER',phone,'2026-07-02','25'),own:supplyRow(2,'TEST LEGACY OTHER',phone,'2026-07-01','25'),blank:supplyRow(2,'TEST LEGACY OTHER','','2026-07-01','25')}))await assert.rejects(supply('legacy-'+key,[row],{revisionReason}),/conflicting source row/,key);
+ assert.deepEqual([await day('2026-07-01'),await day('2026-07-02')],[[8],[16]]);
+ const plan=async(name,date,liters)=>(await supply('legacy-plan',[supplyRow(2,name,phone,date,liters)],{mode:'preview'})).planned[0];
+ assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','8')).action,'unchanged','Re-importing the same figures is harmless');
+ const fresh=await plan('TEST LEGACY OTHER','2026-07-03','5');assert.equal(fresh.match_status,'review');assert.equal(fresh.farmer_id,null);
+ assert.equal((await plan('TEST LEGACY OWNER','2026-07-02','17')).action,'revise');
+ // A person's approval is what makes the spelling count, and it can be withdrawn.
+ let result=run('review-supply-names.mjs','list','names.json');assert.equal(result.status,0,result.stderr);
+ const file=JSON.parse(await readFile(join(dir,'names.json'),'utf8')),entry=file.entries.find(e=>e.source_name==='TEST LEGACY OTHER');assert.equal(entry.farmer_id,id);assert.equal(entry.phone_matches,true);
+ const decide=async decision=>{entry.decision=decision;await writeFile(join(dir,'names.json'),JSON.stringify(file));};
+ result=run('review-supply-names.mjs','approve','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,0,'Undecided names are not approved');
+ await decide('same');assert.notEqual(run('review-supply-names.mjs','approve','names.json').status,0);
+ result=run('review-supply-names.mjs','approve','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,1,result.stderr);
+ assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','9')).action,'revise');assert.equal((await plan('TEST LEGACY OTHER','2026-07-03','5')).farmer_id,id);
+ await decide('different');result=run('review-supply-names.mjs','revoke','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,1,result.stderr);
+ assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','9')).action,'conflict');
+});
+test('two rows cannot revise the same stored record',options,async()=>{
+ await supply('target-1',[supplyRow(2,'TEST TARGET','','2026-07-10','4')]);
+ const rows=[supplyRow(2,'TEST TARGET','0711000080','2026-07-10','5'),supplyRow(3,'TEST TARGET','0711000081','2026-07-10','6')];
+ assert.deepEqual((await supply('target-2',rows,{mode:'preview'})).planned.map(r=>r.action),['revise','conflict']);
+ await assert.rejects(supply('target-2',rows,{revisionReason:'Generic correction'}),/1 conflicting source row.*row 3/);
 });

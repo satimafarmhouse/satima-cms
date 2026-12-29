@@ -35,7 +35,7 @@ export function parseSupplyCsv(text){
 const date=/^\d{4}-\d{2}-\d{2}$/;
 const quantity=/^(?:0|\d+)(?:\.\d{1,6})?$/;
 const clearKey=r=>`${r.source_row}@${r.supply_date}`;
-const normName=value=>String(value||'').trim().replace(/\s+/g,' ').toLowerCase();
+export const normName=value=>String(value||'').trim().replace(/\s+/g,' ').toLowerCase();
 const phonesConflict=(a,b)=>Boolean(a&&b&&a!==b);
 const group=(items,key)=>{const map=new Map();for(const item of items){const k=key(item);if(!k)continue;if(!map.has(k))map.set(k,[]);map.get(k).push(item);}return map;};
 
@@ -58,16 +58,16 @@ export async function planFarmerSupply(db,rows){
  const byPhone=group(farmers,f=>f.phone),byName=group(farmers,f=>normName(f.full_name));
  const {rows:current}=await db.query(`SELECT id,farmer_id,source_row,source_name,source_phone,normalized_phone,source_category,supply_date::text AS supply_date,
   quantity_liters::text AS quantity_liters,original_value,match_status,revision FROM farmer_supply_history WHERE is_current AND supply_date=ANY($1::date[])`,[[...new Set(rows.map(r=>r.supply_date))]]);
- // Spellings already linked to a farmer in stored history stay trusted.
- const {rows:linked}=await db.query('SELECT DISTINCT farmer_id,source_name FROM farmer_supply_history WHERE is_current AND farmer_id IS NOT NULL');
- const aliases=new Set(linked.map(r=>r.farmer_id+'|'+normName(r.source_name)));
+ // Only spellings a person approved count. Links in stored history may rest on a shared phone.
+ const {rows:verified}=await db.query('SELECT farmer_id,name_key FROM farmer_supply_name_aliases WHERE revoked_at IS NULL');
+ const aliases=new Set(verified.map(r=>r.farmer_id+'|'+r.name_key)),targeted=new Map();
  const byDate=group(current,r=>r.supply_date),seen=new Map();
  return rows.map(r=>{
   const name=normName(r.source_name),phone=normalizePhone(r.source_phone),phoneMatches=phone?byPhone.get(phone)||[]:[],nameMatches=byName.get(name)||[];
   let match=null;
   if(phoneMatches.length===1){
-   // A phone needs a name that agrees: the directory name, or a spelling already linked
-   // to this farmer that is not another farmer's name. Phones get shared and reassigned.
+   // A phone needs a name that agrees: the directory name, or a spelling approved
+   // for this farmer that is not another farmer's name. Phones get shared and reassigned.
    const [farmer]=phoneMatches;
    if(normName(farmer.full_name)===name||!nameMatches.length&&aliases.has(farmer.id+'|'+name))match=farmer;
   }else if(!phoneMatches.length&&nameMatches.length===1&&!phonesConflict(phone,nameMatches[0].phone))match=nameMatches[0];
@@ -80,13 +80,15 @@ export async function planFarmerSupply(db,rows){
   if(related.some(x=>x.relation==='ambiguous'))return conflict('This phone is already recorded under a different name or farmer on this date.');
   if(related.length>1)return conflict('Several current records could be this supply entry.');
   if(!related.length)return {...planned,action:'insert'};
-  const {old}=related[0],uncertain=planned.match_status==='review';
+  const {old}=related[0],uncertain=!match;
+  if(targeted.has(old.id))return conflict(`Source row ${targeted.get(old.id)} already matches the same stored record.`);
+  targeted.set(old.id,r.source_row);
   // An identity already confirmed for this entry is never downgraded by a re-import.
   if(old.farmer_id&&!planned.farmer_id){planned.farmer_id=old.farmer_id;planned.match_status=old.match_status;}
   const quantity=r.quantity_liters===''?null:Number(r.quantity_liters),previous=old.quantity_liters===null?null:Number(old.quantity_liters);
   const same=quantity===previous&&old.farmer_id===planned.farmer_id&&old.match_status===planned.match_status&&old.source_category===r.source_category&&old.normalized_phone===phone&&(old.original_value||null)===(r.original_value||null);
   if(same)return {...planned,old,action:'unchanged',cleared:false};
-  if(uncertain&&old.farmer_id)return conflict('The name or phone needs review before a linked record can change.');
+  if(uncertain&&old.farmer_id)return conflict('Confirm this name belongs to the linked farmer before changing the record.');
   return {...planned,old,action:'revise',cleared:previous!==null&&quantity===null};
  });
 }
