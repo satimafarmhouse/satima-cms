@@ -10,11 +10,16 @@ export class SessionStore{
  revoke(token){if(typeof token==='string'&&/^[a-f0-9]{64}$/.test(token))this.entries.delete(tokenHash(token));}
  issue(previous,role='administrator'){this.prune();this.revoke(previous);if(this.entries.size>=this.limit)return null;const token=randomBytes(32).toString('hex');this.entries.set(tokenHash(token),{expires:this.now()+this.ttl,role});return token;}
 }
+// One fingerprint for every configured credential. scrypt keeps the value stored with
+// sessions from being a fast way to guess the administrator password.
+export async function credentialVersion(credentials){
+ return (await scrypt(JSON.stringify(credentials.map(value=>value||null)),'satima-session-version',32,{N:16384,r:8,p:1,maxmem:32*1024*1024})).toString('hex');
+}
 export class PersistentSessionStore{
- constructor(pool,{ttl=30*86400000}={}){this.pool=pool;this.ttl=ttl;}
+ constructor(pool,{ttl=30*86400000,version}={}){if(!/^[a-f0-9]{64}$/.test(version||''))throw new Error('A credential version is required.');this.pool=pool;this.ttl=ttl;this.version=version;}
  async role(token){
   if(typeof token!=='string'||!unsignedToken.test(token))return null;
-  const {rows:[entry]}=await this.pool.query('SELECT role FROM auth_sessions WHERE token_hash=$1 AND expires_at>now()',[tokenHash(token)]);
+  const {rows:[entry]}=await this.pool.query('SELECT role FROM auth_sessions WHERE token_hash=$1 AND expires_at>now() AND credential_version=$2',[tokenHash(token),this.version]);
   return entry?.role||null;
  }
  async revoke(token){if(typeof token==='string'&&unsignedToken.test(token))await this.pool.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(token)]);}
@@ -22,7 +27,7 @@ export class PersistentSessionStore{
   const token=randomBytes(32).toString('hex');
   const client=await this.pool.connect();
   try{await client.query('BEGIN');if(typeof previous==='string'&&unsignedToken.test(previous))await client.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(previous)]);
-   await client.query('INSERT INTO auth_sessions(token_hash,role,expires_at) VALUES($1,$2,now()+$3::interval)',[tokenHash(token),role,`${this.ttl} milliseconds`]);await client.query('COMMIT');return token;
+   await client.query('INSERT INTO auth_sessions(token_hash,role,expires_at,credential_version) VALUES($1,$2,now()+$3::interval,$4)',[tokenHash(token),role,`${this.ttl} milliseconds`,this.version]);await client.query('COMMIT');return token;
   }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
  }
  async prune(){await this.pool.query('DELETE FROM auth_sessions WHERE expires_at<=now()');}

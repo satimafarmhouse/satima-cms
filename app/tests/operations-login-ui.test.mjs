@@ -18,6 +18,6 @@ test('operations farmer profiles omit administrator-only identity and KRA fields
  assert.doesNotMatch(operations,/field\('KRA PIN',farmer\.kra_pin/);
  assert.doesNotMatch(operations,/<th>KRA PIN<\/th>/);
  assert.match(operations,/sensitiveField\('Physical address',registration\.physical_address\)/);
- assert.match(operations,/sensitiveRegistration&&registration\?registrationDetails\(registration\):''/);
+ assert.doesNotMatch(operations,/raw_transcription|registrationDetails|registration-documents|verification\.notes/);
  assert.match(operations,/KRA verification is an Administrator Portal function/);
 });
