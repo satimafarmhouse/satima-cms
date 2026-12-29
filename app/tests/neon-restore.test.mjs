@@ -15,11 +15,20 @@ test('Neon column settings are removed only as top-level statements',async()=>{
   'nested comment':`/* one /* two */;\n${option}\n*/ SELECT 1;`,
   'unfinished statement':`SELECT 1 AS a$b$,\n${option}`,
   'COPY data':`COPY public.notes (body) FROM stdin;\n${option}\nit's $$ open\n\\.\n`,
+  'COPY into a name with line breaks':`COPY public."a\nb ""c"" FROM stdin;\n" ("d\ne") FROM stdin;\n${option}\nit's $$ open\n\\.\n`,
+  'COPY data that looks like SQL':`COPY public."from" (stdin) FROM stdin;\nCOPY public.a (b) FROM stdin;\n${option}\n\\.\n`,
+  'COPY only in a name':`CREATE TABLE "x\nCOPY a FROM stdin;\n" (copy text, stdin text);`,
   'unicode and parameters':`CREATE FUNCTION f(int) RETURNS text AS $é$ SELECT $1::text;\n${option}\n$é$;`};
  for(const [label,statement] of Object.entries(inside)){
   // A real setting before and after proves the filter knows where each construct ends.
   const text=`SET standard_conforming_strings = on;\n\\restrict it's\n-- it's\n${option}\n${statement}\n${option}\nSELECT 'Wanjikũ';\n`,expected=`SET standard_conforming_strings = on;\n\\restrict it's\n-- it's\n${statement}\nSELECT 'Wanjikũ';\n`;
   for(const size of [1,7,text.length*2])assert.equal(await filter(text,size),expected,`${label}, ${size}-byte parts`);
+ }
+});
+test('Neon settings on names with spaces, quotes and line breaks are removed',async()=>{
+ for(const name of ['"two words"','"a ""b"" c"','"a;\nb"','"SET (x);\n\n--"'])for(const size of [1,7,4096]){
+  const text=`SELECT 1;\nALTER TABLE ONLY public.${name} ALTER COLUMN ${name} SET (pg_attver=1);\nSELECT 2;\n`;
+  assert.equal(await filter(text,size),'SELECT 1;\nSELECT 2;\n',name);
  }
 });
 test('other settings, unusual string rules and incomplete SQL are not hidden',async()=>{

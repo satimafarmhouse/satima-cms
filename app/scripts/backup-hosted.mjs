@@ -61,13 +61,15 @@ export async function restoreIsolated(file,target){
  };
  const reader=start(['pg_restore','--no-owner','--no-acl','-f','-']),writer=start(['psql','--quiet','--no-psqlrc','--username=postgres','--dbname=satima_restore','--set=ON_ERROR_STOP=1','--output=/dev/null']);
  writer.p.stdout.resume();
- // COMMIT is sent only after the whole archive was read and pg_restore succeeded.
+ // COMMIT is sent only after the whole archive was delivered and pg_restore succeeded.
  // Without it, PostgreSQL discards everything when the connection closes.
- const sql=async function*(){yield 'BEGIN;\n';yield* withoutNeonOptions(reader.p.stdout);await reader.done;yield 'COMMIT;\n';};
- const results=await Promise.allSettled([pipeline(source,decipher,reader.p.stdin),reader.done,pipeline(sql,writer.p.stdin).catch(e=>{writer.p.stdin.destroy();reader.p.kill();throw e;}),writer.done]);
+ const input=pipeline(source,decipher,reader.p.stdin);let committing=false;
+ const sql=async function*(){yield 'BEGIN;\n';yield* withoutNeonOptions(reader.p.stdout);await Promise.all([input,reader.done]);committing=true;yield 'COMMIT;\n';};
+ const results=await Promise.allSettled([input,reader.done,pipeline(sql,writer.p.stdin).catch(e=>{writer.p.stdin.destroy();reader.p.kill();throw e;}),writer.done]);
  if(results.some(r=>r.status==='rejected')){
   if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});
-  throw new Error('PostgreSQL rejected the restore and nothing was saved. Set BACKUP_ERROR_FILE to a private path and run it again to see why.');
+  // Once COMMIT is sent, a lost connection leaves the outcome unknown, so do not claim either.
+  throw new Error((committing?'The restore failed while saving, so the database may or may not hold the data. Recreate it before trying again.':'The restore failed and nothing was saved.')+' Set BACKUP_ERROR_FILE to a private path and run it again to see why.');
  }
  console.log('Isolated restore completed.');
 }
