@@ -37,6 +37,7 @@ jobs:
       PGUSER: satima_app
       PGPASSWORD: ci-only-synthetic-password
       TEST_ISOLATED_DATABASE: 1
+      TEST_OWNER_DATABASE_URL: postgresql://satima_admin:ci-only-synthetic-password@127.0.0.1:5432/satima_cms
     steps:
       - uses: actions/checkout@v4
         with:

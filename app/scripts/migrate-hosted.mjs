@@ -21,9 +21,10 @@ try {
  }
  // Reapply existing grants after a private restore made with --no-acl.
  await c.query(await readFile(new URL('008_application_role.sql',dir),'utf8'));
+ await c.query(await readFile(new URL('../grants/satima_app.sql',dir),'utf8'));
  // Safe quoting; no password is written to a file or printed in deployment logs.
  await c.query('ALTER ROLE satima_app PASSWORD '+pg.escapeLiteral(password));
  await c.query('SELECT pg_advisory_unlock(728410022)');
  console.log('Database migrations and restricted app credential are ready.');
-} catch(e){console.error('Database preparation failed:',e.code||e.name);process.exitCode=1;}
+} catch(e){console.error('Database preparation failed:',e.code==='P0001'?e.message:e.code||e.name);process.exitCode=1;}
 finally {await c.end();}

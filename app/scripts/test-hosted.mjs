@@ -412,8 +412,7 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
  assert.equal(operationsRegistrationBody.physical_address,'TEST ADDRESS');
  assert.equal(operationsRegistrationBody.contacts[0].full_name,'PRIVATE NEXT OF KIN');
  assert.equal(operationsRegistrationBody.payments[0].mpesa_registered_name,'PRIVATE MPESA NAME');
- assert.deepEqual(operationsRegistrationBody.consents,[]);
- assert.deepEqual(operationsRegistrationBody.verifications,[]);
+ for(const key of ['consents','verifications','sources','directory_sources'])assert(!Object.hasOwn(operationsRegistrationBody,key),key);
  assert.equal((await request(sensitivePath,{headers})).status,401,'Administrator cookie is separate from Operations access');
  const testDb=new pg.Client({connectionString:`postgresql://satima_admin:${secret}@127.0.0.1:${port}/satima_cms`});await testDb.connect();
  // Apply the actual new migration to a legacy-shaped fixture, without touching production tables.
@@ -431,7 +430,7 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
   assert.equal(converted.liters,'1.500000','Historical bottle records keep their litre equivalent');
  }finally{await testDb.query('ROLLBACK');}
  try{
-  await testDb.query(`INSERT INTO farmer_registration_sources(farmer_id,document_name,document_sha256,first_page,last_page,raw_transcription) VALUES($1,$2,$3,1,2,$4)`,[farmer.id,'TEST FORM','a'.repeat(64),JSON.stringify({farmer_signature:'SIGNATURE TRANSCRIPTION'})]);
+  await testDb.query(`INSERT INTO farmer_registration_sources(farmer_id,document_name,document_sha256,first_page,last_page,raw_transcription) VALUES($1,$2,$3,1,2,$4)`,[farmer.id,'TEST FORM','a'.repeat(64),JSON.stringify({farmer_signature:'SIGNATURE TRANSCRIPTION',national_id:'TRANSCRIBED-NID',kra_pin:'TRANSCRIBED-KRA'})]);
   await testDb.query(`INSERT INTO farmer_consents(farmer_id,consent_version,information_accuracy_confirmed,data_processing_consent,communications_consent,consent_given,signed_name,signature_method,consent_date) VALUES($1,'test',true,true,null,true,'SIGNED TEST NAME','signature',now())`,[farmer.id]);
   await testDb.query(`INSERT INTO farmer_verifications(farmer_id,verified_by,national_id_verified,notes) VALUES($1,'TEST OFFICER',true,'TEST VERIFICATION')`,[farmer.id]);
   const elevatedLogin=await request('/api/operations/login',{method:'POST',headers:{Origin:'https://satima.example','Content-Type':'application/json'},body:JSON.stringify({username:'registration-review',password:registrationSecret})});
@@ -641,15 +640,15 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
   await testDb.query('DELETE FROM registration_archive_entries WHERE id=$1',[secondEntry.id]);
   await testDb.query('DELETE FROM farmer_audit_events WHERE farmer_id=$1',[secondFarmer.id]);
   await testDb.query('DELETE FROM farmers WHERE id=$1',[secondFarmer.id]);
-  const elevatedSession=await (await request('/api/operations/session',{headers:elevatedHeaders})).json();assert.equal(elevatedSession.sensitive_registration,true);
+  assert.deepEqual(await (await request('/api/operations/session',{headers:elevatedHeaders})).json(),{role:'viewer'});
  assert.equal((await request('/api/operations/kra-verification',{headers:elevatedHeaders})).status,403);
-  assert.equal((await (await request('/api/operations/session',{headers:viewerHeaders})).json()).sensitive_registration,false);
+  assert.deepEqual(await (await request('/api/operations/session',{headers:viewerHeaders})).json(),{role:'viewer'});
   const sensitiveResponse=await request(sensitivePath,{headers:elevatedHeaders});assert.equal(sensitiveResponse.status,200);
   const sensitive=await sensitiveResponse.json();
   assert(!Object.hasOwn(sensitive,'national_id'));assert(!Object.hasOwn(sensitive,'kra_pin'));
   assert.equal(sensitive.contacts[0].full_name,'PRIVATE NEXT OF KIN');assert.equal(sensitive.payments[0].mpesa_registered_name,'PRIVATE MPESA NAME');
-  assert.equal(sensitive.consents[0].signed_name,'SIGNED TEST NAME');assert.equal(sensitive.verifications[0].verified_by,'TEST OFFICER');
-  assert.equal(sensitive.sources[0].raw_transcription.farmer_signature,'SIGNATURE TRANSCRIPTION');
+  for(const value of ['TRANSCRIBED-NID','TRANSCRIBED-KRA','SIGNATURE TRANSCRIPTION','TEST VERIFICATION','SIGNED TEST NAME'])assert(!JSON.stringify(sensitive).includes(value),'Registration evidence is Administrator-only: '+value);
+  assert.deepEqual(Object.keys(sensitive).sort(),['contacts','id','payments','physical_address','registered_by']);
   assert(!JSON.stringify(sensitive).includes('before_record'),'Administrative audit data must not leak');
   assert.equal((await testDb.query('SELECT count(*)::int AS count FROM farmer_sensitive_access_events WHERE farmer_id=$1',[farmer.id])).rows[0].count,2,'Structured and elevated profile reads are audited');
   assert.equal((await request(sensitivePath,{method:'PUT',headers:elevatedHeaders,body:'{}'})).status,403);
