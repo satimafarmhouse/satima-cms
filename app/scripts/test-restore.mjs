@@ -25,13 +25,21 @@ try{
  sql('postgres','CREATE DATABASE source');
  sql('source',`CREATE TABLE notes(body text);CREATE TABLE people(id int PRIMARY KEY,name text NOT NULL,photo bytea);CREATE TABLE visits(id int REFERENCES people(id),at date);
   INSERT INTO notes VALUES('${line}'),(E'two\\nlines\\\\.'),('');INSERT INTO people SELECT n,'Person '||n,decode(repeat(md5(n::text),2000),'hex') FROM generate_series(1,200) n;INSERT INTO visits SELECT n,'2026-01-01' FROM generate_series(1,200) n;
+  CREATE FUNCTION note_text() RETURNS text LANGUAGE plpgsql AS $body$\nBEGIN\n RETURN 'it''s\n${line}\nend; -- ';\nEND $body$;
+  CREATE FUNCTION plain_text() RETURNS text LANGUAGE sql AS E'SELECT \\'\n${line}\n$$ $body$\\'::text';
+  CREATE TABLE defaults(body text DEFAULT E'\\\\\n${line}\n',"odd ""name" text);COMMENT ON TABLE defaults IS E'first;\n${line}\nlast';
+  CREATE VIEW looks AS SELECT 'a;\n${line}\n'::text AS body;
   ALTER TABLE people ALTER COLUMN name SET (n_distinct=1234567);ALTER TABLE visits ALTER COLUMN at SET (n_distinct=7654321);`);
  const contents=database=>sql(database,"SELECT (SELECT md5(string_agg(body,'|' ORDER BY body)) FROM notes),(SELECT md5(string_agg(p::text,'|' ORDER BY id)) FROM people p),(SELECT count(*) FROM visits),(SELECT count(*) FROM pg_constraint WHERE contype IN('p','f') AND connamespace='public'::regnamespace)");
+ // The whole database as SQL, without pg_dump's random \restrict keys.
+ const everything=database=>run(['exec',name,'pg_dump','-U','postgres','--no-owner','--no-acl',database]).toString().replace(/^\\(un)?restrict .*$/gm,'');
  const dump=run(['exec',name,'pg_dump','-U','postgres','--format=custom','--no-owner','--no-acl','source']),expected=contents('source');
+ sql('source','ALTER TABLE people ALTER COLUMN name RESET (n_distinct);ALTER TABLE visits ALTER COLUMN at RESET (n_distinct);');const original=everything('source');assert.ok(original.split(line).length>=6,'The look-alike text must be present');
  const neon=replaceAll(replaceAll(dump,'n_distinct=1234567','pg_attver=12345678'),'n_distinct=7654321','pg_attver=87654321');
 
  fresh();const good=await encrypt('neon.dump.enc',neon),result=restore(good);
  assert.equal(result.status,0,result.stderr);assert.equal(contents('satima_restore'),expected,'Every row, key and look-alike note must survive');
+ assert.equal(sql('satima_restore','SELECT note_text()'),sql('source','SELECT note_text()'));assert.ok(everything('satima_restore')===original,'The restored database must match the original in full, including function bodies');
 
  // An option nobody has reviewed must stop the restore, explain itself and save nothing.
  fresh();const errors=join(dir,'errors.txt'),unknown=restore(await encrypt('unknown.dump.enc',replaceAll(dump,'n_distinct=1234567','pg_unknwn=12345678')),errors);
@@ -43,5 +51,5 @@ try{
  const altered=await readFile(good);altered[altered.length>>1]^=1;const damaged=join(dir,'damaged.dump.enc');await writeFile(damaged,altered,{mode:0o600});
  assert.notEqual(restore(damaged).status,0);assert.equal(tables(),'0');
  assert.notEqual(spawnSync(process.execPath,[fileURLToPath(new URL('backup-hosted.mjs',import.meta.url)),'restore-isolated',good,'satima-cms-postgres-1'],{env:{...process.env,BACKUP_KEY_FILE:keyFile}}).status,0,'Only disposable containers are accepted');
- console.log('PASS: Neon-only settings removed, all data and keys restored; unknown settings, short and damaged archives save nothing.');
+ console.log('PASS: Neon-only settings removed, the rest of the database restored exactly; unknown settings, short and damaged archives save nothing.');
 }finally{spawnSync(docker,['stop',name],{stdio:'ignore'});await rm(dir,{recursive:true,force:true});}

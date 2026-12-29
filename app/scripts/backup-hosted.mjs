@@ -7,6 +7,7 @@ import {pipeline} from 'node:stream/promises';
 import {Writable} from 'node:stream';
 import {rootCertificates} from 'node:tls';
 import {resolve} from 'node:path';
+import {withoutNeonOptions} from '../neon-restore.mjs';
 const magic=Buffer.from('SATIMA01'),docker=process.env.DOCKER||'/Applications/Docker.app/Contents/Resources/bin/docker';
 async function key(){const path=process.env.BACKUP_KEY_FILE;if(!path)throw new Error('BACKUP_KEY_FILE is required');const info=await stat(path);if(info.mode&0o077)throw new Error('Backup key must be private (mode 0600)');const k=await readFile(path);if(k.length!==32)throw new Error('Backup key must contain 32 random bytes');return k;}
 async function run(args,env,input,output){const p=spawn(docker,args,{env,stdio:['pipe','pipe','pipe']});const errors=[];p.stderr.on('data',b=>{if(errors.reduce((n,b)=>n+b.length,0)<2000000)errors.push(b);});const done=new Promise((yes,no)=>{p.once('error',no);p.once('close',code=>code===0?yes():no(new Error('PostgreSQL backup/restore command failed')));});const jobs=[done];if(input)jobs.push(pipeline(input,p.stdin));else p.stdin.end();if(output)jobs.push(pipeline(p.stdout,output));else p.stdout.resume();try{await Promise.all(jobs);}catch(e){p.kill();await done.catch(()=>{});if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});throw e;}}
@@ -49,17 +50,25 @@ export async function inspect(file){
  await pipeline(source,decipher,sink); // Read through EOF to authenticate the GCM tag.
  if(length<5||prefix.toString()!=='PGDMP')throw new Error('Backup is not a PostgreSQL custom-format archive');
 }
-// Neon adds its own column option (pg_attver), which standard PostgreSQL rejects. Only those
-// whole statements are dropped, never lines inside COPY data. COMMIT is sent only after the
-// complete archive has been read, so a failed restore leaves the database empty.
-const restoreCommand=String.raw`set -o pipefail
-{ echo 'BEGIN;'; pg_restore --no-owner --no-acl -f - | sed -E '/^COPY .* FROM stdin;$/,/^\\\.$/!{/^ALTER TABLE ONLY [^ ]+ ALTER COLUMN [^ ]+ SET \(pg_attver=[0-9]+\);$/d;}' && echo 'COMMIT;'; } | psql --quiet --no-psqlrc --username=postgres --dbname=satima_restore --set=ON_ERROR_STOP=1 --output=/dev/null`;
 export async function restoreIsolated(file,target){
  if(!/^satima-restore-test-[a-f0-9]{8}$/.test(target||''))throw new Error('Restore is restricted to a named disposable local test container');
  await inspect(file); // Authenticate the whole archive before any of it is restored.
- const {source,decipher}=await decrypted(file);
- try{await Promise.all([pipeline(source,decipher),run(['exec','-i',target,'bash','-c',restoreCommand],process.env,decipher,null)]);}
- catch{throw new Error('PostgreSQL rejected the restore and nothing was saved. Set BACKUP_ERROR_FILE to a private path and run it again to see why.');}
+ const {source,decipher}=await decrypted(file),errors=[];
+ const start=args=>{
+  const p=spawn(docker,['exec','-i',target,...args],{stdio:['pipe','pipe','pipe']});p.stderr.on('data',b=>{if(errors.length<2000)errors.push(b);});
+  p.stdin.on('error',()=>{}); // A process that stops early reports its own exit code.
+  return {p,done:new Promise((yes,no)=>{p.once('error',no);p.once('close',code=>code===0?yes():no(new Error('exit '+code)));})};
+ };
+ const reader=start(['pg_restore','--no-owner','--no-acl','-f','-']),writer=start(['psql','--quiet','--no-psqlrc','--username=postgres','--dbname=satima_restore','--set=ON_ERROR_STOP=1','--output=/dev/null']);
+ writer.p.stdout.resume();
+ // COMMIT is sent only after the whole archive was read and pg_restore succeeded.
+ // Without it, PostgreSQL discards everything when the connection closes.
+ const sql=async function*(){yield 'BEGIN;\n';yield* withoutNeonOptions(reader.p.stdout);await reader.done;yield 'COMMIT;\n';};
+ const results=await Promise.allSettled([pipeline(source,decipher,reader.p.stdin),reader.done,pipeline(sql,writer.p.stdin).catch(e=>{writer.p.stdin.destroy();reader.p.kill();throw e;}),writer.done]);
+ if(results.some(r=>r.status==='rejected')){
+  if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});
+  throw new Error('PostgreSQL rejected the restore and nothing was saved. Set BACKUP_ERROR_FILE to a private path and run it again to see why.');
+ }
  console.log('Isolated restore completed.');
 }
 if(process.argv[1]===new URL(import.meta.url).pathname){try{const action=process.argv[2]||'backup';if(action==='backup')await backup();else if(action==='verify')await inspect(process.argv[3]);else if(action==='restore-isolated')await restoreIsolated(process.argv[3],process.argv[4]);else throw new Error('Unknown backup operation');}catch(e){console.error('Backup operation failed:',e.message);process.exitCode=1;}}
