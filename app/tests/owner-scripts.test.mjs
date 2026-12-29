@@ -212,7 +212,7 @@ test('links left by the earlier importer are not proof that a name belongs to a 
  const refused=(mode,file)=>{const result=review(mode,file);assert.notEqual(result.status,0);assert.match(result.stderr,/out of date/);};
  const accepted=(mode,file,changed)=>{const result=review(mode,file);assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout).changed,changed);};
  const active=async()=>(await db.query('SELECT count(*)::int AS n FROM farmer_supply_name_aliases WHERE farmer_id=$1 AND revoked_at IS NULL',[id])).rows[0].n;
- const first=await list('undecided.json');assert.equal(first.status,'not reviewed');assert.deepEqual(first.phone_evidence,{same_as_directory:1,different_from_directory:0,no_phone:0,mixed:false,source_phones:['+254711000070']});
+ const first=await list('undecided.json');assert.equal(first.status,'not reviewed');assert.deepEqual(first.phone_evidence,{directory_phone:'available',same_as_directory:1,different_from_directory:0,not_comparable:0,no_phone:0,mixed:false,source_phones:['+254711000070']});
  accepted('approve','undecided.json',0);
  await list('approve-1.json','same');await list('approve-2.json','same');assert.notEqual(run('review-supply-names.mjs','approve','approve-1.json').status,0,'A reviewer is required');
  accepted('approve','approve-1.json',1);refused('approve','approve-2.json');
@@ -227,6 +227,41 @@ test('links left by the earlier importer are not proof that a name belongs to a 
  await list('approve-4.json','same');await legacyLink(id,'test legacy  OTHER','0711000071','2026-07-04',3);refused('approve','approve-4.json');
  const mixed=await list('approve-5.json','same');assert.equal(mixed.records,2);assert.equal(mixed.phone_evidence.mixed,true);assert.equal(mixed.phone_evidence.different_from_directory,1);
  await db.query("UPDATE farmers SET primary_phone='0711000072' WHERE id=$1",[id]);refused('approve','approve-5.json');assert.equal(await active(),0);
+});
+test('a name decision needs a current list entry with its review token',options,async()=>{
+ const id=await farmer('TEST TOKEN OWNER','0711000075');await legacyLink(id,'TEST TOKEN OTHER','0711000075','2026-07-05',4);
+ const count=async()=>(await db.query('SELECT count(*)::int AS n FROM farmer_supply_name_aliases WHERE farmer_id=$1',[id])).rows[0].n;
+ const listed=run('review-supply-names.mjs','list','token-list.json');assert.equal(listed.status,0,listed.stderr);
+ const entry=JSON.parse(await readFile(join(dir,'token-list.json'),'utf8')).entries.find(e=>e.farmer_id===id),{review_state,...untokened}=entry;assert.match(review_state,/^[a-f0-9]{64}$/);
+ const unlisted={farmer_id:id,source_name:'TEST TOKEN UNLISTED'};
+ const cases={'unlisted without token':unlisted,'unlisted with null token':{...unlisted,review_state:null},'unlisted with borrowed token':{...unlisted,review_state},'listed without token':untokened,'listed with null token':{...untokened,review_state:null},'listed with wrong token':{...untokened,review_state:'0'.repeat(64)}};
+ for(const [label,value] of Object.entries(cases))for(const [mode,decision] of [['approve','same'],['revoke','different']]){
+  // A valid decision in the same file must not be saved either.
+  const entries=label.startsWith('unlisted')?[{...entry,decision},{...value,decision}]:[{...value,decision}];
+  await writeFile(join(dir,'token-case.json'),JSON.stringify({entries}));
+  const result=run('review-supply-names.mjs',mode,'token-case.json','--reviewer=Test Reviewer');assert.notEqual(result.status,0,`${mode}: ${label}`);assert.match(result.stderr,/not in the current review list/);assert.equal(await count(),0,`${mode}: ${label}`);
+ }
+});
+test('an active approval stays listed and revocable without current records',options,async()=>{
+ const phone='0711000076',other='TEST ORPHAN OTHER',id=await farmer('TEST ORPHAN OWNER',phone);await legacyLink(id,other,phone,'2026-07-06',4);
+ const list=async(file,decision='')=>{
+  const listed=run('review-supply-names.mjs','list',file);assert.equal(listed.status,0,listed.stderr);
+  const entry=JSON.parse(await readFile(join(dir,file),'utf8')).entries.find(e=>e.farmer_id===id);if(entry)await writeFile(join(dir,file),JSON.stringify({entries:[{...entry,decision}]}));return entry;
+ };
+ const apply=(mode,file)=>{const result=run('review-supply-names.mjs',mode,file,'--reviewer=Test Reviewer');assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout).changed,1);};
+ const linked=async()=>(await supply('orphan-plan',[supplyRow(2,other,phone,'2026-07-08','5')],{mode:'preview'})).planned[0].farmer_id;
+ await list('orphan-1.json','same');apply('approve','orphan-1.json');
+ await db.query('UPDATE farmer_supply_history SET is_current=false WHERE farmer_id=$1',[id]);assert.equal(await linked(),id);
+ const orphan=await list('orphan-2.json','different');assert.equal(orphan.source_name,other);assert.equal(orphan.status,'approved by Test Reviewer');assert.equal(orphan.records,0);assert.equal(orphan.liters,'0');assert.equal(orphan.first_date,null);
+ apply('revoke','orphan-2.json');assert.equal(await linked(),null);assert.equal(await list('orphan-3.json'),undefined);
+ // The same holds when the directory name later becomes the approved spelling.
+ await legacyLink(id,other,phone,'2026-07-07',4);await list('orphan-4.json','same');apply('approve','orphan-4.json');
+ await db.query('UPDATE farmers SET full_name=$2 WHERE id=$1',[id,other]);
+ assert.equal((await list('orphan-5.json','different')).records,1);apply('revoke','orphan-5.json');
+ // A missing or unreadable directory phone is not reported as a disagreement.
+ await db.query("UPDATE farmers SET full_name='TEST ORPHAN OWNER',primary_phone=NULL WHERE id=$1",[id]);
+ const evidence=(await list('orphan-6.json')).phone_evidence;assert.equal(evidence.directory_phone,'missing');assert.equal(evidence.different_from_directory,0);assert.equal(evidence.not_comparable,1);
+ await db.query("UPDATE farmers SET primary_phone='12' WHERE id=$1",[id]);assert.equal((await list('orphan-7.json')).phone_evidence.directory_phone,'unrecognised');
 });
 test('two rows cannot revise the same stored record',options,async()=>{
  await supply('target-1',[supplyRow(2,'TEST TARGET','','2026-07-10','4')]);

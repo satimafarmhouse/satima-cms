@@ -6,6 +6,8 @@
 // "same"; revoke withdraws approval for "different". Supply history is never changed here.
 // Each decision applies only to the evidence and approval history that was listed, so a
 // file works once: after any change, create a new list and review it again.
+// Every active approval is listed, even with no current records behind it ("records": 0),
+// because the importer still uses it until it is revoked.
 // The file contains personal data: keep it outside the repository.
 import pg from 'pg';
 import {createHash} from 'node:crypto';
@@ -20,17 +22,19 @@ const keyOf=(farmerId,name)=>farmerId+'|'+normName(name);
 async function currentEntries(){
  const {rows}=await db.query(`SELECT h.id,f.id AS farmer_id,f.customer_id,f.full_name,f.primary_phone,h.source_name,h.normalized_phone,h.quantity_liters::text AS liters,h.supply_date::text AS day
   FROM farmer_supply_history h JOIN farmers f ON f.id=h.farmer_id WHERE h.is_current ORDER BY f.full_name,f.id,h.supply_date,h.id`);
- const {rows:aliases}=await db.query('SELECT id,farmer_id,name_key,verified_by,revoked_at::text AS revoked_at FROM farmer_supply_name_aliases ORDER BY verified_at,id');
- const history=new Map(),groups=new Map();
+ const {rows:aliases}=await db.query(`SELECT a.id,a.farmer_id,f.customer_id,f.full_name,f.primary_phone,a.name_key,a.source_name,a.verified_by,a.revoked_at::text AS revoked_at
+  FROM farmer_supply_name_aliases a JOIN farmers f ON f.id=a.farmer_id ORDER BY f.full_name,f.id,a.verified_at,a.id`);
+ const history=new Map(),groups=new Map(),activeKeys=new Set(aliases.filter(a=>!a.revoked_at).map(a=>a.farmer_id+'|'+a.name_key));
  for(const a of aliases){const key=a.farmer_id+'|'+a.name_key;history.set(key,[...(history.get(key)||[]),a]);}
- for(const row of rows){if(normName(row.source_name)===normName(row.full_name))continue;const key=keyOf(row.farmer_id,row.source_name);groups.set(key,[...(groups.get(key)||[]),row]);}
+ for(const row of rows){const key=keyOf(row.farmer_id,row.source_name);if(normName(row.source_name)===normName(row.full_name)&&!activeKeys.has(key))continue;groups.set(key,[...(groups.get(key)||[]),row]);}
+ for(const key of activeKeys)if(!groups.has(key))groups.set(key,[]);
  return [...groups].map(([key,records])=>{
-  const [first]=records,approvals=history.get(key)||[],active=approvals.find(a=>!a.revoked_at),phone=normalizePhone(first.primary_phone);
+  const approvals=history.get(key)||[],active=approvals.find(a=>!a.revoked_at),first=records[0]||active,phone=normalizePhone(first.primary_phone);
   const phones=[...new Set(records.map(r=>r.normalized_phone).filter(Boolean))].sort(),count=test=>records.filter(test).length;
   return {farmer_id:first.farmer_id,customer_id:first.customer_id,full_name:first.full_name,source_name:first.source_name,
    status:active?'approved by '+active.verified_by:approvals.length?'approval withdrawn':'not reviewed',
-   records:records.length,liters:String(records.reduce((sum,r)=>sum+Math.round(Number(r.liters||0)*1e6),0)/1e6),first_date:first.day,last_date:records.at(-1).day,
-   phone_evidence:{same_as_directory:count(r=>phone&&r.normalized_phone===phone),different_from_directory:count(r=>r.normalized_phone&&r.normalized_phone!==phone),no_phone:count(r=>!r.normalized_phone),mixed:phones.length>1,source_phones:phones},
+   records:records.length,liters:String(records.reduce((sum,r)=>sum+Math.round(Number(r.liters||0)*1e6),0)/1e6),first_date:records[0]?.day??null,last_date:records.at(-1)?.day??null,
+   phone_evidence:{directory_phone:phone?'available':first.primary_phone?.trim()?'unrecognised':'missing',same_as_directory:count(r=>phone&&r.normalized_phone===phone),different_from_directory:count(r=>phone&&r.normalized_phone&&r.normalized_phone!==phone),not_comparable:count(r=>!phone&&r.normalized_phone),no_phone:count(r=>!r.normalized_phone),mixed:phones.length>1,source_phones:phones},
    review_state:createHash('sha256').update(JSON.stringify([key,first.full_name,first.primary_phone,records.map(r=>[r.id,r.source_name,r.normalized_phone]),approvals.map(a=>[a.id,a.revoked_at])])).digest('hex'),
    decision:''};
  });
@@ -52,8 +56,8 @@ try{
   const decided=entries.filter(e=>e.decision===(mode==='approve'?'same':'different'));
   if(decided.length)await db.query('SELECT 1 FROM farmers WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE',[decided.map(e=>e.farmer_id)]);
   const current=new Map((await currentEntries()).map(e=>[keyOf(e.farmer_id,e.source_name),e]));
-  const stale=decided.filter(e=>current.get(keyOf(e.farmer_id,e.source_name))?.review_state!==e.review_state);
-  if(stale.length)throw new Error(`${stale.length} decision(s) are out of date because the record or its approval changed after this list was created. Create a new list and review it again.`);
+  const stale=decided.filter(e=>{const entry=current.get(keyOf(e.farmer_id,e.source_name));return !entry||typeof e.review_state!=='string'||e.review_state!==entry.review_state;});
+  if(stale.length)throw new Error(`${stale.length} decision(s) are not in the current review list, or are out of date because the record or its approval changed after this list was created. Create a new list and review it again.`);
   for(const e of decided){
    const values=[e.farmer_id,normName(e.source_name),reviewer];
    const result=mode==='approve'?await db.query('INSERT INTO farmer_supply_name_aliases(farmer_id,name_key,verified_by,source_name) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[...values,e.source_name])
