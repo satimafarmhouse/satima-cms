@@ -1,6 +1,6 @@
 import {collectionsRoutes} from './collections.mjs';
 import {dailyReportsRoutes} from './daily-reports.mjs';
-import {PersistentSessionStore,credentialVersion,LoginLimiter,validViewerHash,verifyViewerPassword} from './security.mjs';
+import {PersistentSessionStore,credentialFingerprint,LoginLimiter,validViewerHash,verifyViewerPassword} from './security.mjs';
 import {listFarmers} from './directory.mjs';
 import {listKra,kraHistory,recordKraCheck} from './kra-verification.mjs';
 import {listOperationsFarmers,operationsFarmerDetail,operationsFarmerRegistrationDetail} from './operations-directory.mjs';
@@ -34,8 +34,9 @@ const registrationViewerEnabled=!!(registrationViewerUsername&&registrationViewe
 const financeUsername=process.env.FINANCE_USERNAME,financePasswordHash=process.env.FINANCE_PASSWORD_HASH;
 if((financeUsername||financePasswordHash)&&(!/^[A-Za-z0-9._-]{3,64}$/.test(financeUsername||'')||financeUsername==='admin'||!validViewerHash(financePasswordHash)))throw new Error('Finance credentials require a distinct username and valid scrypt hash.');
 const financeEnabled=!!(financeUsername&&financePasswordHash);
-const sessions=new PersistentSessionStore(pool,{ttl,version:await credentialVersion([process.env.CMS_PASSWORD,viewerUsername,viewerPasswordHash,registrationViewerUsername,registrationViewerPasswordHash,financeUsername,financePasswordHash])});
+const sessions=new PersistentSessionStore(pool,{ttl,fingerprint:await credentialFingerprint([process.env.CMS_PASSWORD,viewerUsername,viewerPasswordHash,registrationViewerUsername,registrationViewerPasswordHash,financeUsername,financePasswordHash])});
 const viewerSessions=sessions;
+sessions.generation().catch(()=>console.error('Credential state is not ready; retrying on the next request.'));
 const hash=s=>createHash('sha256').update(s).digest();
 const policy=requestPolicy(),port=policy.port,secureCookie=policy.secure?'; Secure':'';
 const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/navigation.js':['navigation.js','text/javascript'],'/dates.js':['dates.js','text/javascript'],'/flagged-review.js':['flagged-review.js','text/javascript'],'/customers.js':['customers.js','text/javascript'],'/distributors.js':['distributors.js','text/javascript'],'/photo-tools.js':['photo-tools.js','text/javascript'],'/milk.js':['milk.js','text/javascript'],'/milk-operations.js':['milk-operations.js','text/javascript'],'/kra-ui.js':['kra-ui.js','text/javascript'],'/login.js':['login.js','text/javascript'],'/style.css':['style.css','text/css'],'/operations.js':['operations.js','text/javascript'],'/portrait-placeholder.svg':['portrait-placeholder.svg','image/svg+xml'],'/favicon.ico':['favicon.ico','image/x-icon'],'/favicon-32.png':['favicon-32.png','image/png'],'/apple-touch-icon.png':['apple-touch-icon.png','image/png'],'/icon-192.png':['icon-192.png','image/png'],'/icon-512.png':['icon-512.png','image/png'],'/site.webmanifest':['site.webmanifest','application/manifest+json']};

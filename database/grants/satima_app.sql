@@ -3,6 +3,7 @@
 -- When a migration grants something new, add it here too (the owner-script test checks).
 REVOKE ALL ON FUNCTION audit_farmer_change() FROM PUBLIC;
 GRANT SELECT ON farmer_registration_summary TO satima_app;
+GRANT INSERT,SELECT ON auth_credential_state TO satima_app;
 GRANT DELETE,INSERT,SELECT ON auth_sessions TO satima_app;
 GRANT INSERT,SELECT ON collections_account_reviews TO satima_app;
 GRANT SELECT ON collections_datasets TO satima_app;
@@ -81,3 +82,4 @@ GRANT UPDATE (status,updated_at) ON milk_distributions TO satima_app;
 GRANT UPDATE (status,reviewed_by,reviewed_at,review_reason) ON milk_inventory_opening_balances TO satima_app;
 GRANT UPDATE (accepted_liters,rejected_liters,rejection_reason,notes,inspected_on,inspected_by,recorded_by,source_portal,updated_at) ON milk_quality_checks TO satima_app;
 GRANT UPDATE (status,notification_status,notification_attempts,notification_claimed_at,notification_next_attempt_at,notification_sent_at,updated_at,revision) ON support_tickets TO satima_app;
+GRANT UPDATE (fingerprint) ON auth_credential_state TO satima_app;

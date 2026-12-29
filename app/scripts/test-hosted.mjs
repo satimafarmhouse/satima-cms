@@ -759,19 +759,6 @@ let detail=await (await request('/api/farmers/'+farmer.id,{headers})).json();
  const localHeaders={Origin:localBase,Cookie:localLogin.headers.get('set-cookie').split(';')[0]};
  assert.equal((await fetch(localBase+'/api/session',{headers:{Cookie:removeHeaders.Cookie}})).status,200,'A separate app process accepts the persistent session');
  assert.equal((await (await fetch(localBase+'/api/drafts/farmer-registration',{headers:{Cookie:laterDraftHeaders.Cookie}})).json()).content.full_name,'Cross-process draft','A separate app process restores the draft');
- // Changing one password signs every account out, including the unchanged ones.
- const rotatedPort='31989',rotatedBase='http://127.0.0.1:'+rotatedPort,rotatedPassword=randomUUID();
- const rotatedServer=spawn(process.execPath,['app/server.mjs'],{env:{...localEnv,PORT:rotatedPort,CMS_PORT:rotatedPort,CMS_PASSWORD:rotatedPassword},stdio:'ignore'});
- try{
-  for(let n=0;n<80;n++){try{if((await fetch(rotatedBase+'/health')).status===200)break;}catch{}await delay(100);}
-  const viewerSignIn=await fetch(localBase+'/api/operations/login',{method:'POST',headers:{Origin:localBase,'Content-Type':'application/json'},body:JSON.stringify({username:env.VIEWER_USERNAME,password:viewerSecret})});assert.equal(viewerSignIn.status,200);
-  const viewerCookie=viewerSignIn.headers.get('set-cookie').split(';')[0];
-  assert.equal((await fetch(localBase+'/api/operations/session',{headers:{Cookie:viewerCookie}})).status,200);
-  assert.equal((await fetch(rotatedBase+'/api/session',{headers:{Cookie:localHeaders.Cookie}})).status,401,'Administrator is signed out after a password change');
-  assert.equal((await fetch(rotatedBase+'/api/operations/session',{headers:{Cookie:viewerCookie}})).status,401,'Operations is signed out after an administrator password change');
-  const again=await fetch(rotatedBase+'/api/login',{method:'POST',headers:{Origin:rotatedBase,'Content-Type':'application/json'},body:JSON.stringify({username:'admin',password:rotatedPassword})});assert.equal(again.status,200);
-  assert.equal((await fetch(rotatedBase+'/api/session',{headers:{Cookie:again.headers.get('set-cookie').split(';')[0]}})).status,200);
- }finally{rotatedServer.kill('SIGTERM');}
  const afterRestart=await fetch(localBase+photoPath,{headers:localHeaders});assert.equal(afterRestart.status,200);assert.deepEqual(Buffer.from(await afterRestart.arrayBuffer()),replacementPhoto,'New app process reads the persisted photograph');
  assert.equal((await fetch(localBase+photoPath,{method:'DELETE',headers:localHeaders})).status,200);
  assert.equal((await request(photoPath,{headers:removeHeaders})).status,404);

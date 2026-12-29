@@ -34,6 +34,7 @@ export function parseSupplyCsv(text){
 
 const date=/^\d{4}-\d{2}-\d{2}$/;
 const quantity=/^(?:0|\d+)(?:\.\d{1,6})?$/;
+const clearKey=r=>`${r.source_row}@${r.supply_date}`;
 const normName=value=>String(value||'').trim().replace(/\s+/g,' ').toLowerCase();
 const phonesConflict=(a,b)=>Boolean(a&&b&&a!==b);
 const group=(items,key)=>{const map=new Map();for(const item of items){const k=key(item);if(!k)continue;if(!map.has(k))map.set(k,[]);map.get(k).push(item);}return map;};
@@ -50,15 +51,20 @@ export async function planFarmerSupply(db,rows){
  const byDate=group(current,r=>r.supply_date),claimed=new Map();
  return rows.map(r=>{
   const phone=normalizePhone(r.source_phone),phoneMatches=phone?byPhone.get(phone)||[]:[],nameMatches=byName.get(normName(r.source_name))||[];
-  let match=phoneMatches.length===1?phoneMatches[0]:null,review=phoneMatches.length>1;
+  // Phones get reassigned: when the name points to somebody else, neither match is safe.
+  const disputed=phoneMatches.length===1&&normName(phoneMatches[0].full_name)!==normName(r.source_name)&&nameMatches.length>0;
+  let match=phoneMatches.length===1&&!disputed?phoneMatches[0]:null,review=phoneMatches.length>1||disputed;
   if(!phoneMatches.length){
    // A shared name with a different valid phone may be a different person.
    if(nameMatches.length===1&&!phonesConflict(phone,nameMatches[0].phone))match=nameMatches[0];
    else review=nameMatches.length>0;
   }
   const planned={...r,normalized_phone:phone,farmer_id:match?.id||null,match_status:match?'matched':review?'review':'unmatched',old:null,reason:null};
-  const olds=(byDate.get(r.supply_date)||[]).filter(o=>planned.farmer_id&&o.farmer_id===planned.farmer_id||phone&&o.normalized_phone===phone||
-   normName(o.source_name)===normName(r.source_name)&&!phonesConflict(phone,o.normalized_phone)&&!(planned.farmer_id&&o.farmer_id&&planned.farmer_id!==o.farmer_id));
+  const sameFarmer=o=>Boolean(planned.farmer_id&&o.farmer_id===planned.farmer_id),differentFarmer=o=>Boolean(planned.farmer_id&&o.farmer_id&&o.farmer_id!==planned.farmer_id),sameName=o=>normName(o.source_name)===normName(r.source_name);
+  const sameDay=byDate.get(r.supply_date)||[];
+  // A shared phone alone never proves two records are the same person.
+  if(sameDay.some(o=>phone&&o.normalized_phone===phone&&!sameFarmer(o)&&(differentFarmer(o)||!sameName(o))))return {...planned,action:'conflict',reason:'This phone is already recorded for a different person on this date.'};
+  const olds=sameDay.filter(o=>sameFarmer(o)||!differentFarmer(o)&&sameName(o)&&!phonesConflict(phone,o.normalized_phone));
   if(olds.length>1)return {...planned,action:'conflict',reason:'Several current records could be this supply entry.'};
   const old=olds[0]||null;
   // An identity already confirmed for this entry is never downgraded by a re-import.
@@ -73,22 +79,26 @@ export async function planFarmerSupply(db,rows){
  });
 }
 
-export async function importFarmerSupply(db,rows,{sourceFilename,sourceHash,normalizedHash,worksheet='Table 1',actor='Satima administrator',revisionReason=null,mode='preview'}={}){
+export async function importFarmerSupply(db,rows,{sourceFilename,sourceHash,normalizedHash,worksheet='Table 1',actor='Satima administrator',revisionReason=null,confirmedClears=[],mode='preview'}={}){
  if(!['preview','apply'].includes(mode))throw new Error('Choose preview or apply.');
  if(!/^[a-f0-9]{64}$/.test(sourceHash||'')||!/^[a-f0-9]{64}$/.test(normalizedHash||''))throw new Error('Source and normalized SHA-256 hashes are required.');
  if(!rows.length)throw new Error('No farmer supply rows found.');
  for(const r of rows){if(!Number.isInteger(r.source_row)||r.source_row<1||!r.source_name?.trim()||!r.source_category?.trim()||!date.test(r.supply_date)||r.quantity_liters!==''&&!quantity.test(r.quantity_liters))throw new Error(`Invalid farmer supply row ${r.source_row}.`);}
- const summarize=planned=>{const count=(key,value)=>planned.filter(r=>r[key]===value).length;return {rows:planned.length,matched:count('match_status','matched'),review:count('match_status','review'),unmatched:count('match_status','unmatched'),inserted:count('action','insert'),revised:count('action','revise'),unchanged:count('action','unchanged'),conflicts:count('action','conflict'),cleared:count('cleared',true)};};
+ const summarize=planned=>{const count=(key,value)=>planned.filter(r=>r[key]===value).length;return {rows:planned.length,matched:count('match_status','matched'),review:count('match_status','review'),unmatched:count('match_status','unmatched'),inserted:count('action','insert'),revised:count('action','revise'),unchanged:count('action','unchanged'),conflicts:count('action','conflict'),cleared:count('cleared',true),clears:planned.filter(r=>r.cleared).map(clearKey)};};
  if(mode==='preview'){const planned=await planFarmerSupply(db,rows);return {...summarize(planned),planned};}
  await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
  try{
   await db.query('SELECT pg_advisory_xact_lock(728410031)');
   const planned=await planFarmerSupply(db,rows),result=summarize(planned);
   const prior=await db.query('SELECT id FROM farmer_supply_import_batches WHERE source_sha256=$1 AND normalized_sha256=$2',[sourceHash,normalizedHash]);
-  if(prior.rowCount){await db.query('ROLLBACK');return {...result,inserted:0,revised:0,unchanged:planned.length,conflicts:0,cleared:0,already_imported:true,planned};}
+  if(prior.rowCount){await db.query('ROLLBACK');return {...result,inserted:0,revised:0,unchanged:planned.length,conflicts:0,cleared:0,clears:[],already_imported:true,planned};}
   const conflicts=planned.filter(r=>r.action==='conflict');
   if(conflicts.length)throw new Error(`Review ${conflicts.length} conflicting source row(s) before importing: ${conflicts.slice(0,10).map(r=>`row ${r.source_row} on ${r.supply_date}`).join(', ')}.`);
   if(result.revised&&(revisionReason||'').trim().length<8)throw new Error(`${result.revised} existing record(s) would change. Add --revision-reason with at least eight characters.`);
+  // A blank cell usually means missing data, so erasing a known volume needs each row named.
+  const confirmed=new Set(confirmedClears),unconfirmed=result.clears.filter(key=>!confirmed.has(key)),unexpected=[...confirmed].filter(key=>!result.clears.includes(key));
+  if(unconfirmed.length)throw new Error(`Blank cells would erase ${unconfirmed.length} recorded quantity(ies). Restore the values, or confirm each one with --confirm-clears=${unconfirmed.join(',')}`);
+  if(unexpected.length)throw new Error(`These confirmed rows do not erase a quantity: ${unexpected.join(',')}. Preview the file again.`);
   const changes=planned.filter(r=>r.action!=='unchanged');
   if(!changes.length){await db.query('ROLLBACK');return {...result,planned};}
   const {rows:[batch]}=await db.query(`INSERT INTO farmer_supply_import_batches(source_filename,source_sha256,normalized_sha256,source_worksheet,actor,revision_reason,record_count) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[sourceFilename,sourceHash,normalizedHash,worksheet,actor,revisionReason,changes.length]);

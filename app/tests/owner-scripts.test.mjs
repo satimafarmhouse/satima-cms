@@ -11,6 +11,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {importFarmerSupply} from '../farmer-supply.mjs';
+import {PersistentSessionStore,credentialFingerprint} from '../security.mjs';
 import {dailyReportsRoutes} from '../daily-reports.mjs';
 
 const ownerUrl=process.env.TEST_OWNER_DATABASE_URL,options={skip:!ownerUrl};
@@ -101,4 +102,56 @@ test('the recovery grants file restores exactly the privileges the migrations gi
  assert.equal((await snapshot()).length,0);
  for(let i=0;i<2;i++)await db.query(await readFile(new URL('../../database/grants/satima_app.sql',import.meta.url),'utf8'));
  assert.deepEqual(await snapshot(),expected);
+});
+
+const supply=(key,rows,extra={})=>importFarmerSupply(db,rows,{sourceFilename:key,sourceHash:hash(key),normalizedHash:hash(key),mode:'apply',...extra});
+const supplyRow=(source_row,source_name,source_phone,supply_date,quantity_liters)=>({source_row,source_name,source_phone,source_category:'Others',supply_date,quantity_liters,original_value:''});
+test('a reused phone number never moves supply history between farmers',options,async()=>{
+ const a=await farmer('TEST REUSE A','0711000020');await supply('reuse-a',[supplyRow(2,'TEST REUSE A','0711000020','2026-09-01','16')]);
+ await db.query("UPDATE farmers SET primary_phone='0711000021' WHERE id=$1",[a]);const b=await farmer('TEST REUSE B','0711000020');
+ const reused=[supplyRow(5,'TEST REUSE B','0711000020','2026-09-01','9')];
+ assert.equal((await supply('reuse-b',reused,{mode:'preview'})).planned[0].action,'conflict');
+ await assert.rejects(supply('reuse-b',reused,{revisionReason:'Generic correction'}),/conflicting source row/);
+ const {rows}=await db.query("SELECT farmer_id,quantity_liters::float8 AS liters FROM farmer_supply_history WHERE is_current AND supply_date='2026-09-01'");assert.deepEqual(rows,[{farmer_id:a,liters:16}]);
+ // The old holder's name with the reassigned phone must not be credited to the new holder.
+ const stale=(await supply('reuse-c',[supplyRow(2,'TEST REUSE A','0711000020','2026-09-02','7')],{mode:'preview'})).planned[0];assert.equal(stale.match_status,'review');assert.equal(stale.farmer_id,null);
+ // Without the disputed phone, B is a separate person and both records stand.
+ await supply('reuse-d',[supplyRow(5,'TEST REUSE B','','2026-09-01','9')]);
+ assert.equal((await db.query("SELECT count(*)::int AS n FROM farmer_supply_history WHERE is_current AND supply_date='2026-09-01' AND farmer_id=ANY($1::uuid[])",[[a,b]])).rows[0].n,2);
+});
+test('a blank cell erases a recorded quantity only when that row is confirmed',options,async()=>{
+ const id=await farmer('TEST CLEAR','0711000030');await supply('clear-1',[supplyRow(4,'TEST CLEAR','0711000030','2026-09-03','16')]);
+ const blank=[supplyRow(4,'TEST CLEAR','0711000030','2026-09-03','')],revisionReason='Generic correction';
+ const value=async()=>(await db.query('SELECT quantity_liters::float8 AS liters FROM farmer_supply_history WHERE is_current AND farmer_id=$1',[id])).rows[0].liters;
+ assert.deepEqual((await supply('clear-2',blank,{mode:'preview'})).clears,['4@2026-09-03']);
+ await assert.rejects(supply('clear-2',blank,{revisionReason}),/erase 1 recorded quantity.*4@2026-09-03/);assert.equal(await value(),16);
+ await assert.rejects(supply('clear-2',blank,{revisionReason,confirmedClears:['4@2026-09-03','9@2026-09-03']}),/do not erase/);assert.equal(await value(),16);
+ await supply('clear-2',blank,{revisionReason,confirmedClears:['4@2026-09-03']});assert.equal(await value(),null);
+});
+test('restoring an earlier password does not revive its sessions',options,async()=>{
+ const pool={query:(...args)=>db.query(...args),connect:async()=>({query:(...args)=>db.query(...args),release(){}})};
+ const start=async password=>new PersistentSessionStore(pool,{fingerprint:await credentialFingerprint([password,'operations'])});
+ const first=await start('first-password'),admin=await first.issue(null,'administrator'),viewer=await first.issue(null,'viewer');
+ assert.equal(await (await start('first-password')).role(admin),'administrator','A restart with the same passwords keeps sessions');
+ const second=await start('second-password');assert.equal(await second.role(admin),null);assert.equal(await second.role(viewer),null);
+ assert.equal(await first.role(admin),null,'The previous process stops accepting its sessions too');
+ const current=await second.issue(null,'administrator');assert.equal(await second.role(current),'administrator');
+ const restored=await start('first-password');for(const token of [admin,viewer,current])assert.equal(await restored.role(token),null);
+ await db.query('UPDATE auth_credential_state SET generation=1');assert.equal((await db.query('SELECT generation::int AS g FROM auth_credential_state')).rows[0].g,3,'The generation never goes back');
+});
+test('migration 047 stops on duplicate current rows without changing them',options,async()=>{
+ const migration=await readFile(new URL('../../database/migrations/047_supply_history_identity.sql',import.meta.url),'utf8'),check=await readFile(new URL('../../database/checks/047_supply_duplicates.sql',import.meta.url),'utf8');
+ const id=await farmer('TEST DUPLICATE','0711000040');
+ await db.query('BEGIN');
+ try{
+  await db.query('DROP INDEX farmer_supply_current_farmer_date');await db.query('DROP INDEX farmer_supply_current_date');
+  await db.query('UPDATE farmer_supply_history SET is_current=false');
+  await db.query('CREATE UNIQUE INDEX farmer_supply_current_source_row ON farmer_supply_history(source_row,supply_date) WHERE is_current');
+  const {rows:[batch]}=await db.query("INSERT INTO farmer_supply_import_batches(source_filename,source_sha256,normalized_sha256,source_worksheet,actor,record_count) VALUES('dup',$1,$1,'s','t',2) RETURNING id",[hash('dup')]);
+  for(const n of [2,3])await db.query("INSERT INTO farmer_supply_history(import_batch_id,farmer_id,source_row,source_name,source_category,supply_date,quantity_liters,match_status) VALUES($1,$2,$3,'TEST DUPLICATE','Others','2026-09-04',$4,'matched')",[batch.id,id,n,String(n)]);
+  const {rows}=await db.query(check);assert.equal(rows.length,1);assert.equal(rows[0].history_ids.length,2);
+  await db.query('SAVEPOINT attempt');await assert.rejects(db.query(migration),/1 farmer\/date pair\(s\)/);await db.query('ROLLBACK TO attempt');
+  await db.query('UPDATE farmer_supply_history SET is_current=false WHERE id=$1',[rows[0].history_ids[0]]);
+  await db.query(migration);assert.equal((await db.query(check)).rows.length,0);
+ }finally{await db.query('ROLLBACK');}
 });
