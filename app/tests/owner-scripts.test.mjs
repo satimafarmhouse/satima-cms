@@ -204,15 +204,29 @@ test('links left by the earlier importer are not proof that a name belongs to a 
  const fresh=await plan('TEST LEGACY OTHER','2026-07-03','5');assert.equal(fresh.match_status,'review');assert.equal(fresh.farmer_id,null);
  assert.equal((await plan('TEST LEGACY OWNER','2026-07-02','17')).action,'revise');
  // A person's approval is what makes the spelling count, and it can be withdrawn.
- let result=run('review-supply-names.mjs','list','names.json');assert.equal(result.status,0,result.stderr);
- const file=JSON.parse(await readFile(join(dir,'names.json'),'utf8')),entry=file.entries.find(e=>e.source_name==='TEST LEGACY OTHER');assert.equal(entry.farmer_id,id);assert.equal(entry.phone_matches,true);
- const decide=async decision=>{entry.decision=decision;await writeFile(join(dir,'names.json'),JSON.stringify(file));};
- result=run('review-supply-names.mjs','approve','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,0,'Undecided names are not approved');
- await decide('same');assert.notEqual(run('review-supply-names.mjs','approve','names.json').status,0);
- result=run('review-supply-names.mjs','approve','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,1,result.stderr);
+ const reviewer='--reviewer=Test Reviewer',review=(mode,file)=>run('review-supply-names.mjs',mode,file,reviewer);
+ const list=async(file,decision='')=>{
+  const listed=run('review-supply-names.mjs','list',file);assert.equal(listed.status,0,listed.stderr);
+  const content=JSON.parse(await readFile(join(dir,file),'utf8')),entry=content.entries.find(e=>e.source_name==='TEST LEGACY OTHER');entry.decision=decision;await writeFile(join(dir,file),JSON.stringify(content));return entry;
+ };
+ const refused=(mode,file)=>{const result=review(mode,file);assert.notEqual(result.status,0);assert.match(result.stderr,/out of date/);};
+ const accepted=(mode,file,changed)=>{const result=review(mode,file);assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout).changed,changed);};
+ const active=async()=>(await db.query('SELECT count(*)::int AS n FROM farmer_supply_name_aliases WHERE farmer_id=$1 AND revoked_at IS NULL',[id])).rows[0].n;
+ const first=await list('undecided.json');assert.equal(first.status,'not reviewed');assert.deepEqual(first.phone_evidence,{same_as_directory:1,different_from_directory:0,no_phone:0,mixed:false,source_phones:['+254711000070']});
+ accepted('approve','undecided.json',0);
+ await list('approve-1.json','same');await list('approve-2.json','same');assert.notEqual(run('review-supply-names.mjs','approve','approve-1.json').status,0,'A reviewer is required');
+ accepted('approve','approve-1.json',1);refused('approve','approve-2.json');
  assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','9')).action,'revise');assert.equal((await plan('TEST LEGACY OTHER','2026-07-03','5')).farmer_id,id);
- await decide('different');result=run('review-supply-names.mjs','revoke','names.json','--reviewer=Test Reviewer');assert.equal(JSON.parse(result.stdout).changed,1,result.stderr);
- assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','9')).action,'conflict');
+ // approve -> revoke -> replay: old files stay dead, in both directions.
+ assert.equal((await list('revoke-1.json','different')).status,'approved by Test Reviewer');accepted('revoke','revoke-1.json',1);
+ for(const file of ['approve-1.json','approve-2.json'])refused('approve',file);refused('revoke','revoke-1.json');
+ assert.equal(await active(),0);assert.equal((await plan('TEST LEGACY OTHER','2026-07-01','9')).action,'conflict');
+ assert.equal((await list('approve-3.json','same')).status,'approval withdrawn');accepted('approve','approve-3.json',1);assert.equal(await active(),1);refused('revoke','revoke-1.json');
+ await list('revoke-2.json','different');accepted('revoke','revoke-2.json',1);
+ // New evidence also requires a new review, and mixed phones are shown.
+ await list('approve-4.json','same');await legacyLink(id,'test legacy  OTHER','0711000071','2026-07-04',3);refused('approve','approve-4.json');
+ const mixed=await list('approve-5.json','same');assert.equal(mixed.records,2);assert.equal(mixed.phone_evidence.mixed,true);assert.equal(mixed.phone_evidence.different_from_directory,1);
+ await db.query("UPDATE farmers SET primary_phone='0711000072' WHERE id=$1",[id]);refused('approve','approve-5.json');assert.equal(await active(),0);
 });
 test('two rows cannot revise the same stored record',options,async()=>{
  await supply('target-1',[supplyRow(2,'TEST TARGET','','2026-07-10','4')]);
