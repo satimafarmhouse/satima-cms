@@ -7,9 +7,10 @@ import {pipeline} from 'node:stream/promises';
 import {Writable} from 'node:stream';
 import {rootCertificates} from 'node:tls';
 import {resolve} from 'node:path';
+import {withoutNeonOptions} from '../neon-restore.mjs';
 const magic=Buffer.from('SATIMA01'),docker=process.env.DOCKER||'/Applications/Docker.app/Contents/Resources/bin/docker';
 async function key(){const path=process.env.BACKUP_KEY_FILE;if(!path)throw new Error('BACKUP_KEY_FILE is required');const info=await stat(path);if(info.mode&0o077)throw new Error('Backup key must be private (mode 0600)');const k=await readFile(path);if(k.length!==32)throw new Error('Backup key must contain 32 random bytes');return k;}
-async function run(args,env,input,output){const p=spawn(docker,args,{env,stdio:['pipe','pipe','pipe']});const errors=[];p.stderr.on('data',b=>{if(errors.reduce((n,b)=>n+b.length,0)<2000000)errors.push(b);});const done=new Promise((yes,no)=>{p.once('error',no);p.once('close',code=>code===0?yes():no(new Error('PostgreSQL backup/restore command failed')));});const jobs=[done];if(input)jobs.push(pipeline(input,p.stdin));else p.stdin.end();if(output)jobs.push(pipeline(p.stdout,output));else p.stdout.resume();try{await Promise.all(jobs);}catch(e){p.kill();if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});throw e;}}
+async function run(args,env,input,output){const p=spawn(docker,args,{env,stdio:['pipe','pipe','pipe']});const errors=[];p.stderr.on('data',b=>{if(errors.reduce((n,b)=>n+b.length,0)<2000000)errors.push(b);});const done=new Promise((yes,no)=>{p.once('error',no);p.once('close',code=>code===0?yes():no(new Error('PostgreSQL backup/restore command failed')));});const jobs=[done];if(input)jobs.push(pipeline(input,p.stdin));else p.stdin.end();if(output)jobs.push(pipeline(p.stdout,output));else p.stdout.resume();try{await Promise.all(jobs);}catch(e){p.kill();await done.catch(()=>{});if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});throw e;}}
 export async function backup(){
  const u=new URL(process.env.ADMIN_DATABASE_URL||'');if(u.pathname!=='/satima_cms'||u.searchParams.get('sslmode')!=='verify-full')throw new Error('A verified-TLS satima_cms owner connection is required');
  const k=await key(),dir=resolve(process.env.BACKUP_DIR||'database/backups');await mkdir(dir,{recursive:true,mode:0o700});
@@ -51,8 +52,25 @@ export async function inspect(file){
 }
 export async function restoreIsolated(file,target){
  if(!/^satima-restore-test-[a-f0-9]{8}$/.test(target||''))throw new Error('Restore is restricted to a named disposable local test container');
- const {source,decipher}=await decrypted(file);
- await Promise.all([pipeline(source,decipher),run(['exec','-i',target,'pg_restore','--username=postgres','--dbname=satima_restore','--no-owner','--no-acl','--single-transaction'],process.env,decipher,null)]);
+ await inspect(file); // Authenticate the whole archive before any of it is restored.
+ const {source,decipher}=await decrypted(file),errors=[];
+ const start=args=>{
+  const p=spawn(docker,['exec','-i',target,...args],{stdio:['pipe','pipe','pipe']});p.stderr.on('data',b=>{if(errors.length<2000)errors.push(b);});
+  p.stdin.on('error',()=>{}); // A process that stops early reports its own exit code.
+  return {p,done:new Promise((yes,no)=>{p.once('error',no);p.once('close',code=>code===0?yes():no(new Error('exit '+code)));})};
+ };
+ const reader=start(['pg_restore','--no-owner','--no-acl','-f','-']),writer=start(['psql','--quiet','--no-psqlrc','--username=postgres','--dbname=satima_restore','--set=ON_ERROR_STOP=1','--output=/dev/null']);
+ writer.p.stdout.resume();
+ // COMMIT is sent only after the whole archive was delivered and pg_restore succeeded.
+ // Without it, PostgreSQL discards everything when the connection closes.
+ const input=pipeline(source,decipher,reader.p.stdin);let committing=false;
+ const sql=async function*(){yield 'BEGIN;\n';yield* withoutNeonOptions(reader.p.stdout);await Promise.all([input,reader.done]);committing=true;yield 'COMMIT;\n';};
+ const results=await Promise.allSettled([input,reader.done,pipeline(sql,writer.p.stdin).catch(e=>{writer.p.stdin.destroy();reader.p.kill();throw e;}),writer.done]);
+ if(results.some(r=>r.status==='rejected')){
+  if(process.env.BACKUP_ERROR_FILE)await writeFile(process.env.BACKUP_ERROR_FILE,Buffer.concat(errors),{mode:0o600});
+  // Once COMMIT is sent, a lost connection leaves the outcome unknown, so do not claim either.
+  throw new Error((committing?'The restore failed while saving, so the database may or may not hold the data. Recreate it before trying again.':'The restore failed and nothing was saved.')+' Set BACKUP_ERROR_FILE to a private path and run it again to see why.');
+ }
  console.log('Isolated restore completed.');
 }
 if(process.argv[1]===new URL(import.meta.url).pathname){try{const action=process.argv[2]||'backup';if(action==='backup')await backup();else if(action==='verify')await inspect(process.argv[3]);else if(action==='restore-isolated')await restoreIsolated(process.argv[3],process.argv[4]);else throw new Error('Unknown backup operation');}catch(e){console.error('Backup operation failed:',e.message);process.exitCode=1;}}
