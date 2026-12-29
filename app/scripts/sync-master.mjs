@@ -75,7 +75,7 @@ try{
   }else if(item.result==='added'){
    const fields=spec.fields.filter(field=>source[field]!==undefined&&source[field]!==null&&String(source[field]).trim()!=='');
    const values=fields.map(field=>String(source[field]).trim());
-   if(entity==='farmers'){fields.push('registration_status','registration_date');values.push('not_registered',null);}
+   if(entity==='farmers'){fields.push('customer_id','registration_status','registration_date');values.push(null,'not_registered',null);}
    else if(entity==='customers'){fields.push('source_sha256');values.push(sourceHash);}
    else{
     fields.push('record_type','source_sha256');values.push(source.record_type,sourceHash);

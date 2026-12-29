@@ -98,8 +98,8 @@ try{
   await db.query(`INSERT INTO distributors(name,record_type,parent_id,lines_person_name,phone_number,source_sha256) VALUES($1,'store',$2,$3,$4,$5)`,[item.Store,parent,item['Lines Person']||null,item['Lines Person Phone']||null,sourceHash]);
  }
  for(const item of plan.contacts_to_fill){
-  const column=item.field==='Lines Person'?'lines_person_name':'phone_number';
-  await db.query(`UPDATE distributors SET ${column}=$2,updated_at=now() WHERE id=$1 AND ${column} IS NULL`,[item.id,item.value]);
+  const column=item.field;if(!['lines_person_name','phone_number'].includes(column))throw new Error('Unexpected contact field.');
+  const filled=await db.query(`UPDATE distributors SET ${column}=$2,updated_at=now() WHERE id=$1 AND nullif(btrim(${column}),'') IS NULL`,[item.id,item.value]);if(filled.rowCount!==1)throw new Error('Contact changed since check.');
  }
  const {rows:[run]}=await db.query('INSERT INTO master_sync_runs(entity,source_sha256,plan_sha256,row_count) VALUES($1,$2,$3,$4) RETURNING id',['distributors',sourceHash,plan.plan_sha256,source.length]);
  for(const row of source){

@@ -10,22 +10,37 @@ export class SessionStore{
  revoke(token){if(typeof token==='string'&&/^[a-f0-9]{64}$/.test(token))this.entries.delete(tokenHash(token));}
  issue(previous,role='administrator'){this.prune();this.revoke(previous);if(this.entries.size>=this.limit)return null;const token=randomBytes(32).toString('hex');this.entries.set(tokenHash(token),{expires:this.now()+this.ttl,role});return token;}
 }
+// One fingerprint for every configured credential. scrypt keeps the stored value
+// from being a fast way to guess the administrator password.
+export async function credentialFingerprint(credentials){
+ return (await scrypt(JSON.stringify(credentials.map(value=>value||null)),'satima-credential-fingerprint',32,{N:16384,r:8,p:1,maxmem:32*1024*1024})).toString('hex');
+}
 export class PersistentSessionStore{
- constructor(pool,{ttl=30*86400000}={}){this.pool=pool;this.ttl=ttl;}
+ constructor(pool,{ttl=30*86400000,fingerprint}={}){if(!/^[a-f0-9]{64}$/.test(fingerprint||''))throw new Error('A credential fingerprint is required.');this.pool=pool;this.ttl=ttl;this.fingerprint=fingerprint;this.pending=null;}
+ // Registers this process's credentials once. The database advances the generation when
+ // they differ from the last ones used; a failed attempt is retried on the next request.
+ generation(){
+  this.pending??=this.pool.query('INSERT INTO auth_credential_state(fingerprint) VALUES($1) ON CONFLICT(singleton) DO UPDATE SET fingerprint=EXCLUDED.fingerprint RETURNING generation::text',[this.fingerprint]).then(({rows:[row]})=>row.generation).catch(error=>{this.pending=null;throw error;});
+  return this.pending;
+ }
  async role(token){
   if(typeof token!=='string'||!unsignedToken.test(token))return null;
-  const {rows:[entry]}=await this.pool.query('SELECT role FROM auth_sessions WHERE token_hash=$1 AND expires_at>now()',[tokenHash(token)]);
+  const {rows:[entry]}=await this.pool.query('SELECT s.role FROM auth_sessions s JOIN auth_credential_state c ON c.generation=s.credential_generation WHERE s.token_hash=$1 AND s.expires_at>now() AND s.credential_generation=$2',[tokenHash(token),await this.generation()]);
   return entry?.role||null;
  }
  async revoke(token){if(typeof token==='string'&&unsignedToken.test(token))await this.pool.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(token)]);}
  async issue(previous,role='administrator'){
-  const token=randomBytes(32).toString('hex');
+  const generation=await this.generation(),token=randomBytes(32).toString('hex');
   const client=await this.pool.connect();
-  try{await client.query('BEGIN');if(typeof previous==='string'&&unsignedToken.test(previous))await client.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(previous)]);
-   await client.query('INSERT INTO auth_sessions(token_hash,role,expires_at) VALUES($1,$2,now()+$3::interval)',[tokenHash(token),role,`${this.ttl} milliseconds`]);await client.query('COMMIT');return token;
+  try{await client.query('BEGIN');
+   // Holds the generation until commit. A process whose passwords were replaced gets no
+   // row, so the sign-in fails instead of returning a session that cannot be used.
+   if(!(await client.query('SELECT 1 FROM auth_credential_state WHERE generation=$1 FOR SHARE',[generation])).rowCount){await client.query('ROLLBACK');return null;}
+   if(typeof previous==='string'&&unsignedToken.test(previous))await client.query('DELETE FROM auth_sessions WHERE token_hash=$1',[tokenHash(previous)]);
+   await client.query('INSERT INTO auth_sessions(token_hash,role,expires_at,credential_generation) VALUES($1,$2,now()+$3::interval,$4)',[tokenHash(token),role,`${this.ttl} milliseconds`,generation]);await client.query('COMMIT');return token;
   }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
  }
- async prune(){await this.pool.query('DELETE FROM auth_sessions WHERE expires_at<=now()');}
+ async prune(){await this.pool.query('DELETE FROM auth_sessions WHERE expires_at<=now() OR credential_generation IS DISTINCT FROM (SELECT generation FROM auth_credential_state)');}
 }
 const unsignedToken=/^[a-f0-9]{64}$/;
 export async function hashViewerPassword(password,salt=randomBytes(16)){

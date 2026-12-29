@@ -1,6 +1,6 @@
 import {collectionsRoutes} from './collections.mjs';
 import {dailyReportsRoutes} from './daily-reports.mjs';
-import {PersistentSessionStore,LoginLimiter,validViewerHash,verifyViewerPassword} from './security.mjs';
+import {PersistentSessionStore,credentialFingerprint,LoginLimiter,validViewerHash,verifyViewerPassword} from './security.mjs';
 import {listFarmers} from './directory.mjs';
 import {listKra,kraHistory,recordKraCheck} from './kra-verification.mjs';
 import {listOperationsFarmers,operationsFarmerDetail,operationsFarmerRegistrationDetail} from './operations-directory.mjs';
@@ -23,8 +23,7 @@ import {readPdfBody,batchMetadata,createArchiveBatch,listArchiveBatches,listArch
 if(!process.env.CMS_PASSWORD||process.env.CMS_PASSWORD.length<9)throw new Error('CMS_PASSWORD must be at least 9 characters.');
 const sessionDays=Number(process.env.AUTH_SESSION_DAYS||30);
 if(!Number.isInteger(sessionDays)||sessionDays<1||sessionDays>30)throw new Error('AUTH_SESSION_DAYS must be between 1 and 30.');
-const ttl=sessionDays*86400000,sessions=new PersistentSessionStore(pool,{ttl}),attempts=new LoginLimiter();
-const viewerSessions=sessions,viewerAttempts=new LoginLimiter();
+const ttl=sessionDays*86400000,attempts=new LoginLimiter(),viewerAttempts=new LoginLimiter();
 const viewerUsername=process.env.VIEWER_USERNAME,viewerPasswordHash=process.env.VIEWER_PASSWORD_HASH;
 if((viewerUsername||viewerPasswordHash)&&(!/^[A-Za-z0-9._-]{3,64}$/.test(viewerUsername||'')||!validViewerHash(viewerPasswordHash)))throw new Error('Viewer credentials must be configured together with a valid scrypt hash.');
 const viewerEnabled=!!(viewerUsername&&viewerPasswordHash);
@@ -35,10 +34,14 @@ const registrationViewerEnabled=!!(registrationViewerUsername&&registrationViewe
 const financeUsername=process.env.FINANCE_USERNAME,financePasswordHash=process.env.FINANCE_PASSWORD_HASH;
 if((financeUsername||financePasswordHash)&&(!/^[A-Za-z0-9._-]{3,64}$/.test(financeUsername||'')||financeUsername==='admin'||!validViewerHash(financePasswordHash)))throw new Error('Finance credentials require a distinct username and valid scrypt hash.');
 const financeEnabled=!!(financeUsername&&financePasswordHash);
+const sessions=new PersistentSessionStore(pool,{ttl,fingerprint:await credentialFingerprint([process.env.CMS_PASSWORD,viewerUsername,viewerPasswordHash,registrationViewerUsername,registrationViewerPasswordHash,financeUsername,financePasswordHash])});
+const viewerSessions=sessions;
+sessions.generation().catch(()=>console.error('Credential state is not ready; retrying on the next request.'));
 const hash=s=>createHash('sha256').update(s).digest();
 const policy=requestPolicy(),port=policy.port,secureCookie=policy.secure?'; Secure':'';
 const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/navigation.js':['navigation.js','text/javascript'],'/dates.js':['dates.js','text/javascript'],'/flagged-review.js':['flagged-review.js','text/javascript'],'/customers.js':['customers.js','text/javascript'],'/distributors.js':['distributors.js','text/javascript'],'/photo-tools.js':['photo-tools.js','text/javascript'],'/milk.js':['milk.js','text/javascript'],'/milk-operations.js':['milk-operations.js','text/javascript'],'/kra-ui.js':['kra-ui.js','text/javascript'],'/login.js':['login.js','text/javascript'],'/style.css':['style.css','text/css'],'/operations.js':['operations.js','text/javascript'],'/portrait-placeholder.svg':['portrait-placeholder.svg','image/svg+xml'],'/favicon.ico':['favicon.ico','image/x-icon'],'/favicon-32.png':['favicon-32.png','image/png'],'/apple-touch-icon.png':['apple-touch-icon.png','image/png'],'/icon-192.png':['icon-192.png','image/png'],'/icon-512.png':['icon-512.png','image/png'],'/site.webmanifest':['site.webmanifest','application/manifest+json'],'/sw.js':['sw.js','text/javascript'],'/pwa.js':['pwa.js','text/javascript'],'/icon-maskable-192.png':['icon-maskable-192.png','image/png'],'/icon-maskable-512.png':['icon-maskable-512.png','image/png']};
 files['/collections-shell.js']=['collections-shell.js','text/javascript'];
+files['/daily-reports.js']=['daily-reports.js','text/javascript'];
 files['/daily-reports.css']=['daily-reports.css','text/css'];
 files['/collections-simple.js']=['collections-simple.js','text/javascript'];
 files['/collections-simple.css']=['collections-simple.css','text/css'];
@@ -188,7 +191,7 @@ const server=http.createServer(async(req,res)=>{
   if(!validPassword||(!elevated&&credentials.username!==viewerUsername))throw new Problem(401,'Incorrect username or password.');
   viewerAttempts.clear(key);
   const token=await viewerSessions.issue(cookieToken(req,'satima_viewer_session'),elevated?'registration_viewer':'viewer');
-  if(!token)throw new Problem(503,'Sign-in capacity reached. Try again shortly.');
+  if(!token)throw new Problem(503,'Sign-in is not available right now. Try again in a minute.');
   res.setHeader('Set-Cookie',`satima_viewer_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl/1000}${secureCookie}`);draftDevice(req,res);
   return send(res,200,{ok:true});
  }
@@ -201,13 +204,13 @@ const server=http.createServer(async(req,res)=>{
  const validPassword=timingSafeEqual(hash(b.password),hash(process.env.CMS_PASSWORD));
  const finance=financeEnabled&&b.username===financeUsername&&await verifyViewerPassword(b.password,financePasswordHash);
  if(!finance&&(b.username!=='admin'||!validPassword))throw new Problem(401,'Incorrect username or password.');
- attempts.clear(key);const token=await sessions.issue(cookieToken(req),finance?'finance':'administrator');if(!token)throw new Problem(503,'Sign-in capacity reached. Try again shortly.');
+ attempts.clear(key);const token=await sessions.issue(cookieToken(req),finance?'finance':'administrator');if(!token)throw new Problem(503,'Sign-in is not available right now. Try again in a minute.');
  res.setHeader('Set-Cookie',`satima_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl/1000}${secureCookie}`);draftDevice(req,res);return send(res,200,{ok:true});
  }
  if(path.startsWith('/api/operations/')){
   const viewer=await viewerSession(req);
   if(!viewer)throw new Problem(401,'Sign in to Head of Operations.');
-  if(path==='/api/operations/session'&&req.method==='GET'){draftDevice(req,res);return send(res,200,{role:'viewer',sensitive_registration:viewer.role==='registration_viewer'});}
+  if(path==='/api/operations/session'&&req.method==='GET'){draftDevice(req,res);return send(res,200,{role:'viewer'});}
   if(path==='/api/operations/logout'&&req.method==='POST'){
    await viewerSessions.revoke(viewer.token);res.setHeader('Set-Cookie',`satima_viewer_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookie}`);await clearDevice(req,res);return send(res,200,{ok:true});
   }
@@ -222,7 +225,7 @@ const server=http.createServer(async(req,res)=>{
   }
   if(await milkRoutes(req,res,path,url,'/api/operations/milk-collections',viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,'Operations'))return;
   if(await operationalRoutes(req,res,path,url,'/api/operations/milk-processing',viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername,'Operations'))return;
-  if(path==='/api/operations/kra-verification'&&req.method==='GET')return send(res,200,await listKra(pool,url.searchParams));
+  if(path==='/api/operations/kra-verification')throw new Problem(403,'KRA verification is available in the Administrator Portal only.');
   if(path==='/api/operations/customers'&&req.method==='GET')return send(res,200,await listCustomers(pool,url.searchParams));
   if(path==='/api/operations/distributors'&&req.method==='GET')return send(res,200,await listDistributors(pool,url.searchParams));
   const viewerDistributor=path.match(/^\/api\/operations\/distributors\/([^/]+)$/);
@@ -230,18 +233,15 @@ const server=http.createServer(async(req,res)=>{
   const viewerCustomer=path.match(/^\/api\/operations\/customers\/([^/]+)$/);
   if(viewerCustomer&&req.method==='GET'){if(!uuid.test(viewerCustomer[1]))throw new Problem(400,'Invalid customer identifier.');return send(res,200,await customerDetail(pool,viewerCustomer[1]));}
   const operationsKra=path.match(/^\/api\/operations\/kra-verification\/([^/]+)$/);
-  if(operationsKra){if(!uuid.test(operationsKra[1]))throw new Problem(400,'Invalid farmer identifier.');
-   if(req.method==='GET')return send(res,200,await kraHistory(pool,operationsKra[1]));
-   if(req.method==='POST'){const input=await body(req),actor=viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername;return send(res,201,await transaction(c=>recordKraCheck(c,operationsKra[1],input,actor,'Operations'),actor));}
-  }
+  if(operationsKra)throw new Problem(403,'KRA verification is available in the Administrator Portal only.');
   if(req.method!=='GET')throw new Problem(403,'Operations access is read-only.');
   if(path==='/api/operations/farmers')return send(res,200,await listOperationsFarmers(pool,url.searchParams));
   const viewerDocuments=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents$/);
-  if(viewerDocuments){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');return send(res,200,await farmerArchiveDocuments(viewerDocuments[1],true));}
+  if(viewerDocuments)throw new Problem(403,'Original registration documents are available in the Administrator Portal only.');
   const viewerPdf=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration-documents\/([^/]+)\/pdf$/);
-  if(viewerPdf){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');if(url.searchParams.has('download'))throw new Problem(403,'Downloads require administrator access.');return sendPdf(res,await protectedPdf({farmerId:viewerPdf[1],entryId:viewerPdf[2],viewer:true}));}
+  if(viewerPdf)throw new Problem(403,'Original registration documents are available in the Administrator Portal only.');
   const registrationDetail=path.match(/^\/api\/operations\/farmers\/([^/]+)\/registration$/);
-  if(registrationDetail){if(viewer.role!=='registration_viewer')throw new Problem(403,'Sensitive registration access is required.');if(!uuid.test(registrationDetail[1]))throw new Problem(400,'Invalid farmer identifier.');return send(res,200,await operationsFarmerRegistrationDetail(pool,registrationDetail[1],registrationViewerUsername));}
+  if(registrationDetail){if(!uuid.test(registrationDetail[1]))throw new Problem(400,'Invalid farmer identifier.');return send(res,200,await operationsFarmerRegistrationDetail(pool,registrationDetail[1],viewer.role==='registration_viewer'?registrationViewerUsername:viewerUsername));}
   const viewerPhoto=path.match(/^\/api\/operations\/farmers\/([^/]+)\/photo$/);
   if(viewerPhoto){if(!uuid.test(viewerPhoto[1]))throw new Problem(400,'Invalid farmer identifier.');return sendPhotograph(res,await readPhotograph(pool,viewerPhoto[1],true));}
   const viewerFarmer=path.match(/^\/api\/operations\/farmers\/([^/]+)$/);
