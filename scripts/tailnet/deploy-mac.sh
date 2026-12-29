@@ -188,8 +188,12 @@ case "$action" in
     tables="$(db_scalar "SELECT count(*) FROM pg_tables WHERE schemaname='public'")"
     if [[ "$tables" != 0 ]]; then
       [[ $replace == 1 ]] || die "The tailnet database already has data ($tables tables). Use 'redeploy', or 'deploy --replace' to load a newer backup."
-      say 'Backing up the current tailnet copy before replacing it'
-      bash database/scripts/backup.sh
+      say 'Encrypted snapshot of the current tailnet copy before replacing it'
+      # Same key and format as the nightly backup (install-local-backup.sh); never a plaintext dump.
+      local_key="$HOME/Library/Application Support/satima-tailnet/backup.key"
+      [[ -f "$local_key" ]] || die "No local backup key at $local_key. Run scripts/tailnet/install-local-backup.sh first."
+      BACKUP_KEY_FILE="$local_key" BACKUP_DIR="$HOME/SatimaBackups/snapshots" DOCKER="$DOCKER" \
+        node scripts/tailnet/backup-local.mjs || die 'Snapshot failed; nothing was replaced.'
       compose down -v
       compose up -d --wait postgres
     fi

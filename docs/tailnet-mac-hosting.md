@@ -42,11 +42,26 @@ Operations, Registration Viewer and Finance logins are disabled unless their `*_
 | --- | --- |
 | Status | `scripts/tailnet/deploy-mac.sh status` |
 | Deploy newer code, keep data | `git pull && scripts/tailnet/deploy-mac.sh redeploy` |
-| Load a newer production backup | `scripts/tailnet/deploy-mac.sh deploy --replace --backup … --key …` (takes a local backup of the current copy first) |
-| Backup of this copy | `make backup` (writes to the clone's git-ignored `database/backups/`) |
+| Load a newer production backup | `scripts/tailnet/deploy-mac.sh deploy --replace --backup … --key …` (takes an encrypted snapshot of the current copy into `~/SatimaBackups/snapshots` first) |
+| Encrypted backup of this copy now | `node scripts/tailnet/backup-local.mjs` with `BACKUP_KEY_FILE` set (see below) |
 | Stop (keeps data) | `scripts/tailnet/deploy-mac.sh stop` |
 
+## Backups of this copy
+Edits made on the phone stay in this copy, so it is backed up separately from production.
+
+| What | Where | When |
+| --- | --- | --- |
+| Nightly encrypted backup of this copy | `~/SatimaBackups/preview` | 01:30 every night (launchd `com.satima.tailnet.backup`, log `~/Library/Logs/satima-tailnet-backup.log`) |
+| Snapshot before `deploy --replace` | `~/SatimaBackups/snapshots` | Each time the data is replaced |
+| Production (Neon) nightly backups | the original checkout's backup folder (`backup-config.json`) | Existing job, unchanged |
+
+- Install or move the nightly job with `scripts/tailnet/install-local-backup.sh`. It creates the key once at `~/Library/Application Support/satima-tailnet/backup.key` (mode 600). **Keep a copy of that key in your password manager**: without it the archives cannot be opened.
+- Backups sit outside every git checkout, so deleting or re-cloning a repo never removes them.
+- Every archive is AES-256-GCM encrypted, authenticated and checksummed. Archives older than 30 days are pruned; the newest 7 are always kept.
+- Restore one with `scripts/tailnet/restore-encrypted.mjs` (same format as the Neon backups).
+- Still a single machine: for disaster recovery, also copy `~/SatimaBackups` to an encrypted external drive or owner-controlled cloud storage.
+
 ## Security notes
-- Anyone on your tailnet can reach the login page. Keep the tailnet to your own devices, or add a Tailscale ACL that limits who can reach the Mac on port 443.
-- This copy holds real farmer PII. Treat the Mac's disk, the clone's `.env` and `database/backups/` as sensitive. FileVault should be on.
-- Sessions are DB-backed and last 7 days here (`AUTH_SESSION_DAYS`). Changing a password does not end existing sessions. To sign everyone out, run `DELETE FROM auth_sessions;` via `make db-shell` in the clone.
+- Anyone on your tailnet can reach the login page. Keep the tailnet to your own devices, or add a Tailscale ACL that limits who can reach the Mac on port 8443.
+- This copy holds real farmer PII. Treat the Mac's disk, the clone's `.env` and `~/SatimaBackups` as sensitive. FileVault should be on.
+- Changing any password signs everyone out (migration 048). To sign everyone out without a password change, see `app/scripts/revoke-sessions.mjs`.

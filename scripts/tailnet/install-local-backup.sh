@@ -9,7 +9,8 @@ LABEL="com.satima.tailnet.backup"
 NODE="$(command -v node)"
 KEYDIR="$HOME/Library/Application Support/satima-tailnet"
 KEY="$KEYDIR/backup.key"
-DIR="$ROOT/database/backups/encrypted"
+# Backups live outside every git checkout, so deleting or re-cloning a repo can't take them with it.
+DIR="$HOME/SatimaBackups/preview"
 LOG="$HOME/Library/Logs/satima-tailnet-backup.log"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 

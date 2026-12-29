@@ -9,7 +9,8 @@
 //   sidecar is written. Verified archives older than 30 days are removed (the newest 7 are always kept).
 // - Run by launchd as com.satima.tailnet.backup at 01:30 (scripts/tailnet/install-local-backup.sh).
 //
-// Env: BACKUP_KEY_FILE (32 random bytes, mode 600, outside every repo), BACKUP_DIR, DOCKER.
+// Env: BACKUP_KEY_FILE (32 random bytes, mode 600, outside every repo), BACKUP_DIR (default
+// ~/SatimaBackups/preview, outside every git checkout), DOCKER.
 // `--self-test` exercises encryption, verification and retention on synthetic data in a temp folder.
 import {spawn} from 'node:child_process';
 import {createCipheriv, createHash, randomBytes} from 'node:crypto';
@@ -75,7 +76,7 @@ function dump(docker) {
 function dockerUp(docker) { return new Promise(r => { const p = spawn(docker, ['inspect', '-f', '{{.State.Running}}', CONTAINER], {stdio: ['ignore', 'pipe', 'ignore']}); let o = ''; p.stdout.on('data', b => o += b); p.once('error', () => r(false)); p.once('close', c => r(c === 0 && o.trim() === 'true')); }); }
 
 async function main() {
-  const dir = resolve(process.env.BACKUP_DIR || join(homedir(), 'Developer/satima-tailnet/database/backups/encrypted'));
+  const dir = resolve(process.env.BACKUP_DIR || join(homedir(), 'SatimaBackups/preview'));
   const docker = process.env.DOCKER || '/Applications/Docker.app/Contents/Resources/bin/docker';
   const key = await loadKey();
   await mkdir(dir, {recursive: true, mode: 0o700});
