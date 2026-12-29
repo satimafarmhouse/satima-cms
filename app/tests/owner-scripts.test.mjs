@@ -1,0 +1,104 @@
+// Owner-run imports and recovery, tested end to end in a temporary database.
+// Requires TEST_OWNER_DATABASE_URL for a disposable PostgreSQL server; synthetic data only.
+import test,{before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import pg from 'pg';
+import {PDFDocument} from 'pdf-lib';
+import {spawnSync} from 'node:child_process';
+import {createHash,randomBytes} from 'node:crypto';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {importFarmerSupply} from '../farmer-supply.mjs';
+import {dailyReportsRoutes} from '../daily-reports.mjs';
+
+const ownerUrl=process.env.TEST_OWNER_DATABASE_URL,options={skip:!ownerUrl};
+const name='satima_scripts_'+randomBytes(4).toString('hex');
+let admin,db,dir,url;
+before(async()=>{
+ if(!ownerUrl)return;
+ if(!['localhost','127.0.0.1'].includes(new URL(ownerUrl).hostname))throw new Error('Owner script tests only run against a local server.');
+ admin=new pg.Client({connectionString:ownerUrl});await admin.connect();await admin.query(`CREATE DATABASE ${name}`);
+ url=new URL(ownerUrl);url.pathname='/'+name;url=url.toString();
+ db=new pg.Client({connectionString:url});await db.connect();
+ const migrations=new URL('../../database/migrations/',import.meta.url);
+ for(const file of (await readdir(migrations)).filter(f=>f.endsWith('.sql')).sort())await db.query(await readFile(new URL(file,migrations),'utf8'));
+ dir=await mkdtemp(join(tmpdir(),'satima-owner-test-'));
+});
+after(async()=>{await db?.end();if(admin){await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);await admin.end();}if(dir)await rm(dir,{recursive:true,force:true});});
+const run=(script,...args)=>spawnSync(process.execPath,[fileURLToPath(new URL('../scripts/'+script,import.meta.url)),...args],{cwd:dir,env:{...process.env,ADMIN_DATABASE_URL:url},encoding:'utf8'});
+const hash=value=>createHash('sha256').update(value).digest('hex');
+const farmer=(full_name,phone)=>db.query("INSERT INTO farmers(full_name,primary_phone,registered_by) VALUES($1,$2,'TEST') RETURNING id",[full_name,phone]).then(r=>r.rows[0].id);
+
+test('supply imports keep other months and revise only the same person and date',options,async()=>{
+ const a=await farmer('TEST SUPPLY A','0711000001'),b=await farmer('TEST SUPPLY B','0711000002');
+ const row=(source_row,letter,phone,supply_date,quantity_liters)=>({source_row,source_name:'TEST SUPPLY '+letter,source_phone:phone,source_category:'Others',supply_date,quantity_liters,original_value:''});
+ const go=(key,rows,extra={})=>importFarmerSupply(db,rows,{sourceFilename:key,sourceHash:hash(key),normalizedHash:hash(key),mode:'apply',...extra});
+ const current=()=>db.query("SELECT farmer_id,supply_date::text AS day,quantity_liters::float8 AS liters,revision FROM farmer_supply_history WHERE is_current ORDER BY 2,3").then(r=>r.rows);
+ const october=[row(2,'A','0711000001','2026-10-05','10'),row(3,'B','0711000002','2026-10-05','11')];
+ assert.equal((await go('october',october)).inserted,2);
+ // Same row numbers, another month: October must remain.
+ assert.equal((await go('november',[row(2,'A','0711000001','2026-11-05','20'),row(3,'B','0711000002','2026-11-05','21')])).inserted,2);
+ assert.deepEqual((await current()).map(r=>[r.day,r.liters]),[['2026-10-05',10],['2026-10-05',11],['2026-11-05',20],['2026-11-05',21]]);
+ // Same date and row number, different person: nobody is displaced.
+ const c=await farmer('TEST SUPPLY C','0711000003');
+ await go('other-route',[row(2,'C','0711000003','2026-11-05','30')]);assert.equal((await current()).length,5);
+ // A correction needs a reason, keeps the old value and increments the revision, even if rows moved.
+ const corrected=[row(9,'A','0711000001','2026-11-05','25'),row(3,'B','0711000002','2026-11-05','21')];
+ await assert.rejects(go('correction',corrected),/revision-reason/);
+ const result=await go('correction',corrected,{revisionReason:'Corrected November sheet'});
+ assert.equal(result.revised,1);assert.equal(result.unchanged,1);
+ const fixed=(await current()).find(r=>r.farmer_id===a&&r.day==='2026-11-05');assert.equal(fixed.liters,25);assert.equal(fixed.revision,2);
+ assert.equal((await db.query('SELECT count(*)::int AS n FROM farmer_supply_history WHERE farmer_id=$1 AND NOT is_current',[a])).rows[0].n,1);
+ assert.equal((await go('october',october)).already_imported,true);assert.equal((await current()).length,5);
+ await assert.rejects(go('repeated',[row(2,'B','0711000002','2026-12-05','1'),row(3,'B','0711000002','2026-12-05','2')]),/conflicting source row/);
+ assert.ok(b&&c);
+});
+test('supply rows with a known name but a different phone go to review',options,async()=>{
+ await farmer('TEST SHARED NAME','0711000010');
+ const preview=phone=>importFarmerSupply(db,[{source_row:2,source_name:'Test Shared Name',source_phone:phone,source_category:'Others',supply_date:'2026-10-06',quantity_liters:'5'}],{sourceHash:hash('x'),normalizedHash:hash('x')}).then(r=>r.planned[0].match_status);
+ assert.equal(await preview('0799999999'),'review');assert.equal(await preview(''),'matched');assert.equal(await preview('+254711000010'),'matched');
+});
+test('distributor synchronization stores the lines person and phone in their own fields',options,async()=>{
+ await db.query("INSERT INTO distributors(name,record_type,source_sha256) VALUES('TESTDIST','distributor',repeat('a',64))");
+ await db.query("INSERT INTO distributors(name,record_type,parent_id,source_sha256) SELECT 'TEST STORE','store',id,repeat('a',64) FROM distributors WHERE name='TESTDIST'");
+ await writeFile(join(dir,'d.csv'),'Distributor,Store,Lines Person,Lines Person Phone\nTESTDIST,TEST STORE,Fictional Person,0700000009\n');
+ for(const mode of ['check','apply']){const result=run('sync-distributor-stores.mjs',mode,'d.csv','d.plan');assert.equal(result.status,0,result.stderr);}
+ assert.deepEqual((await db.query("SELECT lines_person_name,phone_number FROM distributors WHERE name='TEST STORE'")).rows[0],{lines_person_name:'Fictional Person',phone_number:'0700000009'});
+});
+test('master synchronization adds an unregistered farmer without a Farmer ID',options,async()=>{
+ await writeFile(join(dir,'f.csv'),'full_name,primary_phone,category\nTEST MASTER ADD,0722000111,Others\n');
+ for(const mode of ['preview','apply']){const result=run('sync-master.mjs',mode,'farmers','f.csv','f.plan');assert.equal(result.status,0,result.stderr);}
+ assert.deepEqual((await db.query("SELECT customer_id,registration_status FROM farmers WHERE full_name='TEST MASTER ADD'")).rows[0],{customer_id:null,registration_status:'not_registered'});
+});
+test('a complete paper form creates a profile for review and can be re-run',options,async()=>{
+ const pdf=await PDFDocument.create();for(let i=0;i<8;i++)pdf.addPage();const bytes=Buffer.from(await pdf.save());await writeFile(join(dir,'forms.pdf'),bytes);
+ const form=(i,extra={})=>({page_start:i*2+1,page_end:i*2+2,full_name:'TEST FORM '+i,primary_phone:'073300000'+i,action:'hold',...extra});
+ const manifest={batch_id:'BATCH-TEST',batch_name:'Test',original_filename:'forms.pdf',document_path:'forms.pdf',document_sha256:hash(bytes),forms:[form(0,{action:'create',registration_date:'01/10/2026',registered_by:'TEST OFFICER',gender:'female',gender_source:'registration_document',date_of_birth:'02/03/1980'}),form(1),form(2),form(3)]};
+ await writeFile(join(dir,'m.json'),JSON.stringify(manifest));
+ let result=run('import-registration-forms.mjs','m.json','apply');assert.equal(result.status,0,result.stderr);
+ const {rows:[saved]}=await db.query("SELECT f.registration_status,f.customer_id,f.gender,f.gender_verified_at IS NOT NULL AS dated,f.date_of_birth::text AS dob,s.raw_transcription->>'registration_date' AS form_date FROM farmers f JOIN farmer_registration_sources s ON s.farmer_id=f.id WHERE f.full_name='TEST FORM 0'");
+ assert.deepEqual(saved,{registration_status:'review_required',customer_id:null,gender:'female',dated:true,dob:'1980-03-02',form_date:'01/10/2026'});
+ result=run('import-registration-forms.mjs','m.json','apply');assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/already_applied/);
+});
+test('Daily Reports returns calendar dates from PostgreSQL and loads its renderer',options,async()=>{
+ await db.query("INSERT INTO daily_report_imports(id,source_shas,row_counts,expected_control_totals,importer_version,actor) VALUES('t','{}','{}','{}','1','t')");
+ await db.query("INSERT INTO daily_report_days(operational_date,report_type,validation_status,import_id,overall_litres_calculated) VALUES('2026-10-05','EOD','OK','t',15)");
+ await db.query("INSERT INTO daily_report_home_monthly(import_id,month,home_deliveries) VALUES('t','2026-10-01',3)");
+ const call=async(path)=>{let body='';const res={setHeader(){},writeHead(){},end(value){body=String(value);}};await dailyReportsRoutes({method:'GET'},res,path,new URL(path,'http://satima.test'),{pool:db,role:'administrator'});return body;};
+ const data=JSON.parse(await call('/api/daily-reports'));
+ assert.equal(data.days[0].date,'2026-10-05');assert.equal(data.homeMonthly[0].month,'2026-10');assert.equal(data.calculations.monthly.at(-1).totalLitres,15);
+ assert.match(await call('/api/daily-reports/export.csv'),/"2026-10-05"/);
+ const page=await call('/daily-reports');assert.ok(page.indexOf('src="/daily-reports.js"')>0&&page.indexOf('src="/daily-reports.js"')<page.indexOf('src="/api/daily-reports/daily-reports.js"'));
+ const response=await fetch(`http://127.0.0.1:${process.env.CMS_PORT}/daily-reports.js`);assert.equal(response.status,200);assert.match(await response.text(),/mountDailyReports/);
+});
+test('the recovery grants file restores exactly the privileges the migrations give',options,async()=>{
+ const snapshot=async()=>(await db.query(`SELECT c.relname,'' AS col,a.privilege_type AS p FROM pg_class c,aclexplode(c.relacl) a WHERE c.relnamespace='public'::regnamespace AND a.grantee='satima_app'::regrole
+  UNION ALL SELECT c.relname,t.attname,a.privilege_type FROM pg_class c JOIN pg_attribute t ON t.attrelid=c.oid,aclexplode(t.attacl) a WHERE c.relnamespace='public'::regnamespace AND a.grantee='satima_app'::regrole ORDER BY 1,2,3`)).rows;
+ const expected=await snapshot();assert.ok(expected.length>50);
+ await db.query('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM satima_app');await db.query('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM satima_app');
+ assert.equal((await snapshot()).length,0);
+ for(let i=0;i<2;i++)await db.query(await readFile(new URL('../../database/grants/satima_app.sql',import.meta.url),'utf8'));
+ assert.deepEqual(await snapshot(),expected);
+});

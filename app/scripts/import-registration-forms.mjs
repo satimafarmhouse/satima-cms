@@ -64,7 +64,7 @@ try {
     const {rows:[state]} = await db.query(`SELECT
       (SELECT count(*)::int FROM registration_archive_entries WHERE batch_id=$1) AS entries,
       (SELECT count(*)::int FROM farmer_registration_sources WHERE document_sha256=$2) AS sources`, [manifest.batch_id, checksum]);
-    assert.deepEqual(state, {entries:4, sources:4}, 'Existing import is incomplete');
+    assert.deepEqual(state, {entries:4, sources:4-summary.held_for_review}, 'Existing import is incomplete');
     await db.query('ROLLBACK');
     console.log(JSON.stringify({...summary, source_sha256:checksum, already_applied:true}));
     process.exit(0);
@@ -110,15 +110,18 @@ try {
         (right(regexp_replace(coalesce(primary_phone,''),'[^0-9]','','g'),9)=$1 OR ($2::text IS NOT NULL AND national_id=$2)) FOR UPDATE`,
         [lastNine(sourcePhone), clean(form.national_id)]);
       assert.equal(conflicts.rowCount, 0, 'New form now conflicts with an existing identifier');
+      // Unconfirmed profiles cannot carry registration evidence. The form's date and
+      // officer stay in raw_transcription until an administrator completes registration.
+      const gender = clean(form.gender) || 'not_verified';
       const {rows:[row]} = await db.query(`INSERT INTO farmers(
         customer_id,record_kind,registration_status,status,full_name,national_id,primary_phone,
         registered_business_name,physical_address,village_area,sub_location,location,sub_county,county,
-        kra_pin,registration_date,registered_by,gender,gender_source,date_of_birth,preferred_language,category)
-        VALUES(NULL,'registered','review_required','pending_verification',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+        kra_pin,registration_date,gender,gender_source,gender_verified_at,date_of_birth,preferred_language,category)
+        VALUES(NULL,'registered','review_required','pending_verification',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,$12,$13,CASE WHEN $12='not_verified' THEN NULL ELSE now() END,$14,$15,$16)
         RETURNING id,customer_id`, [form.full_name,clean(form.national_id),sourcePhone,clean(form.registered_business_name),
         clean(form.physical_address),clean(form.village_area),clean(form.sub_location),clean(form.location),clean(form.sub_county),
-        clean(form.county),clean(form.kra_pin),dateIso(form.registration_date),clean(form.registered_by),clean(form.gender||'not_verified'),
-        clean(form.gender_source),dateIso(form.date_of_birth),clean(form.preferred_language),clean(form.category)]);
+        clean(form.county),clean(form.kra_pin),gender,
+        gender==='not_verified'?null:clean(form.gender_source),dateIso(form.date_of_birth),clean(form.preferred_language),clean(form.category)]);
       farmerId = row.id; created.push(row.customer_id);
     }
 

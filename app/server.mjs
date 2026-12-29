@@ -39,6 +39,7 @@ const hash=s=>createHash('sha256').update(s).digest();
 const policy=requestPolicy(),port=policy.port,secureCookie=policy.secure?'; Secure':'';
 const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/navigation.js':['navigation.js','text/javascript'],'/dates.js':['dates.js','text/javascript'],'/flagged-review.js':['flagged-review.js','text/javascript'],'/customers.js':['customers.js','text/javascript'],'/distributors.js':['distributors.js','text/javascript'],'/photo-tools.js':['photo-tools.js','text/javascript'],'/milk.js':['milk.js','text/javascript'],'/milk-operations.js':['milk-operations.js','text/javascript'],'/kra-ui.js':['kra-ui.js','text/javascript'],'/login.js':['login.js','text/javascript'],'/style.css':['style.css','text/css'],'/operations.js':['operations.js','text/javascript'],'/portrait-placeholder.svg':['portrait-placeholder.svg','image/svg+xml'],'/favicon.ico':['favicon.ico','image/x-icon'],'/favicon-32.png':['favicon-32.png','image/png'],'/apple-touch-icon.png':['apple-touch-icon.png','image/png'],'/icon-192.png':['icon-192.png','image/png'],'/icon-512.png':['icon-512.png','image/png'],'/site.webmanifest':['site.webmanifest','application/manifest+json']};
 files['/collections-shell.js']=['collections-shell.js','text/javascript'];
+files['/daily-reports.js']=['daily-reports.js','text/javascript'];
 files['/daily-reports.css']=['daily-reports.css','text/css'];
 files['/collections-simple.js']=['collections-simple.js','text/javascript'];
 files['/collections-simple.css']=['collections-simple.css','text/css'];

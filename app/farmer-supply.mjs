@@ -34,25 +34,75 @@ export function parseSupplyCsv(text){
 
 const date=/^\d{4}-\d{2}-\d{2}$/;
 const quantity=/^(?:0|\d+)(?:\.\d{1,6})?$/;
+const normName=value=>String(value||'').trim().replace(/\s+/g,' ').toLowerCase();
+const phonesConflict=(a,b)=>Boolean(a&&b&&a!==b);
+const group=(items,key)=>{const map=new Map();for(const item of items){const k=key(item);if(!k)continue;if(!map.has(k))map.set(k,[]);map.get(k).push(item);}return map;};
+
+// Row numbers only describe a position in one file. A supply record is identified
+// by the person and the supply date, so another month or another file can never
+// retire history it does not contain.
+export async function planFarmerSupply(db,rows){
+ const {rows:farmers}=await db.query("SELECT id,full_name,primary_phone FROM farmers WHERE record_kind='registered'");
+ for(const farmer of farmers)farmer.phone=normalizePhone(farmer.primary_phone);
+ const byPhone=group(farmers,f=>f.phone),byName=group(farmers,f=>normName(f.full_name));
+ const {rows:current}=await db.query(`SELECT id,farmer_id,source_row,source_name,source_phone,normalized_phone,source_category,supply_date::text AS supply_date,
+  quantity_liters::text AS quantity_liters,original_value,match_status,revision FROM farmer_supply_history WHERE is_current AND supply_date=ANY($1::date[])`,[[...new Set(rows.map(r=>r.supply_date))]]);
+ const byDate=group(current,r=>r.supply_date),claimed=new Map();
+ return rows.map(r=>{
+  const phone=normalizePhone(r.source_phone),phoneMatches=phone?byPhone.get(phone)||[]:[],nameMatches=byName.get(normName(r.source_name))||[];
+  let match=phoneMatches.length===1?phoneMatches[0]:null,review=phoneMatches.length>1;
+  if(!phoneMatches.length){
+   // A shared name with a different valid phone may be a different person.
+   if(nameMatches.length===1&&!phonesConflict(phone,nameMatches[0].phone))match=nameMatches[0];
+   else review=nameMatches.length>0;
+  }
+  const planned={...r,normalized_phone:phone,farmer_id:match?.id||null,match_status:match?'matched':review?'review':'unmatched',old:null,reason:null};
+  const olds=(byDate.get(r.supply_date)||[]).filter(o=>planned.farmer_id&&o.farmer_id===planned.farmer_id||phone&&o.normalized_phone===phone||
+   normName(o.source_name)===normName(r.source_name)&&!phonesConflict(phone,o.normalized_phone)&&!(planned.farmer_id&&o.farmer_id&&planned.farmer_id!==o.farmer_id));
+  if(olds.length>1)return {...planned,action:'conflict',reason:'Several current records could be this supply entry.'};
+  const old=olds[0]||null;
+  // An identity already confirmed for this entry is never downgraded by a re-import.
+  if(old?.farmer_id&&!planned.farmer_id){planned.farmer_id=old.farmer_id;planned.match_status=old.match_status;}
+  const keys=[old&&'record:'+old.id,planned.farmer_id&&'farmer:'+planned.farmer_id,phone&&'phone:'+phone,!phone&&!planned.farmer_id&&'name:'+normName(r.source_name)].filter(Boolean).map(k=>k+'|'+r.supply_date);
+  const repeated=keys.map(k=>claimed.get(k)).find(row=>row!==undefined);for(const k of keys)claimed.set(k,r.source_row);
+  if(repeated!==undefined)return {...planned,action:'conflict',reason:`Source row ${repeated} already covers this person and date.`};
+  if(!old)return {...planned,action:'insert'};
+  const quantity=r.quantity_liters===''?null:Number(r.quantity_liters),previous=old.quantity_liters===null?null:Number(old.quantity_liters);
+  const same=quantity===previous&&old.farmer_id===planned.farmer_id&&old.match_status===planned.match_status&&old.source_category===r.source_category&&old.normalized_phone===phone&&(old.original_value||null)===(r.original_value||null);
+  return {...planned,old,action:same?'unchanged':'revise',cleared:previous!==null&&quantity===null};
+ });
+}
+
 export async function importFarmerSupply(db,rows,{sourceFilename,sourceHash,normalizedHash,worksheet='Table 1',actor='Satima administrator',revisionReason=null,mode='preview'}={}){
+ if(!['preview','apply'].includes(mode))throw new Error('Choose preview or apply.');
  if(!/^[a-f0-9]{64}$/.test(sourceHash||'')||!/^[a-f0-9]{64}$/.test(normalizedHash||''))throw new Error('Source and normalized SHA-256 hashes are required.');
  if(!rows.length)throw new Error('No farmer supply rows found.');
  for(const r of rows){if(!Number.isInteger(r.source_row)||r.source_row<1||!r.source_name?.trim()||!r.source_category?.trim()||!date.test(r.supply_date)||r.quantity_liters!==''&&!quantity.test(r.quantity_liters))throw new Error(`Invalid farmer supply row ${r.source_row}.`);}
- const {rows:existing}=await db.query(`SELECT f.id,f.full_name,f.primary_phone FROM farmers f WHERE f.record_kind='registered'`);
- const normName=s=>String(s||'').trim().replace(/\s+/g,' ').toLowerCase();const byPhone=new Map(),byName=new Map();
- for(const f of existing){const p=normalizePhone(f.primary_phone),n=normName(f.full_name);if(p){if(!byPhone.has(p))byPhone.set(p,[]);byPhone.get(p).push(f);}if(!byName.has(n))byName.set(n,[]);byName.get(n).push(f);}
- const planned=rows.map(r=>{const p=normalizePhone(r.source_phone),pc=p?(byPhone.get(p)||[]):[],nc=byName.get(normName(r.source_name))||[];const match=pc.length===1?pc[0]:pc.length===0&&nc.length===1?nc[0]:null;return {...r,normalized_phone:p,farmer_id:match?.id||null,match_status:match?'matched':pc.length>1||nc.length>1?'review':'unmatched'};});
- const result={rows:planned.length,matched:planned.filter(r=>r.match_status==='matched').length,review:planned.filter(r=>r.match_status==='review').length,unmatched:planned.filter(r=>r.match_status==='unmatched').length,inserted:0,skipped:0};
- if(mode==='preview')return {...result,planned};
- if(mode!=='apply')throw new Error('Choose preview or apply.');
+ const summarize=planned=>{const count=(key,value)=>planned.filter(r=>r[key]===value).length;return {rows:planned.length,matched:count('match_status','matched'),review:count('match_status','review'),unmatched:count('match_status','unmatched'),inserted:count('action','insert'),revised:count('action','revise'),unchanged:count('action','unchanged'),conflicts:count('action','conflict'),cleared:count('cleared',true)};};
+ if(mode==='preview'){const planned=await planFarmerSupply(db,rows);return {...summarize(planned),planned};}
  await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
- try{await db.query('SELECT pg_advisory_xact_lock(728410031)');const prior=await db.query('SELECT id FROM farmer_supply_import_batches WHERE source_sha256=$1 AND normalized_sha256=$2',[sourceHash,normalizedHash]);if(prior.rowCount){await db.query('ROLLBACK');return {...result,skipped:planned.length,already_imported:true,planned};}
-  const {rows:[batch]}=await db.query(`INSERT INTO farmer_supply_import_batches(source_filename,source_sha256,normalized_sha256,source_worksheet,actor,revision_reason,record_count) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[sourceFilename,sourceHash,normalizedHash,worksheet,actor,revisionReason,planned.length]);
-  const oldResult=await db.query('SELECT id,source_row,supply_date,revision FROM farmer_supply_history WHERE is_current AND source_row=ANY($1::int[]) FOR UPDATE',[planned.map(r=>r.source_row)]);
-  const oldByKey=new Map(oldResult.rows.map(r=>[`${r.source_row}|${r.supply_date.toISOString().slice(0,10)}`,r]));
-  for(const old of oldResult.rows)await db.query('UPDATE farmer_supply_history SET is_current=false WHERE id=$1',[old.id]);
+ try{
+  await db.query('SELECT pg_advisory_xact_lock(728410031)');
+  const planned=await planFarmerSupply(db,rows),result=summarize(planned);
+  const prior=await db.query('SELECT id FROM farmer_supply_import_batches WHERE source_sha256=$1 AND normalized_sha256=$2',[sourceHash,normalizedHash]);
+  if(prior.rowCount){await db.query('ROLLBACK');return {...result,inserted:0,revised:0,unchanged:planned.length,conflicts:0,cleared:0,already_imported:true,planned};}
+  const conflicts=planned.filter(r=>r.action==='conflict');
+  if(conflicts.length)throw new Error(`Review ${conflicts.length} conflicting source row(s) before importing: ${conflicts.slice(0,10).map(r=>`row ${r.source_row} on ${r.supply_date}`).join(', ')}.`);
+  if(result.revised&&(revisionReason||'').trim().length<8)throw new Error(`${result.revised} existing record(s) would change. Add --revision-reason with at least eight characters.`);
+  const changes=planned.filter(r=>r.action!=='unchanged');
+  if(!changes.length){await db.query('ROLLBACK');return {...result,planned};}
+  const {rows:[batch]}=await db.query(`INSERT INTO farmer_supply_import_batches(source_filename,source_sha256,normalized_sha256,source_worksheet,actor,revision_reason,record_count) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[sourceFilename,sourceHash,normalizedHash,worksheet,actor,revisionReason,changes.length]);
+  const retired=changes.filter(r=>r.old).map(r=>r.old.id);
+  if(retired.length){const updated=await db.query('UPDATE farmer_supply_history SET is_current=false WHERE id=ANY($1::uuid[]) AND is_current',[retired]);if(updated.rowCount!==retired.length)throw new Error('Supply history changed during the import.');}
   const columns=['import_batch_id','farmer_id','source_row','source_name','source_phone','normalized_phone','source_category','supply_date','quantity_liters','original_value','match_status','revision'];
-  for(let start=0;start<planned.length;start+=100){const chunk=planned.slice(start,start+100),values=[],placeholders=[];for(const r of chunk){const old=oldByKey.get(`${r.source_row}|${r.supply_date}`),row=[batch.id,r.farmer_id,r.source_row,r.source_name,r.source_phone||null,r.normalized_phone,r.source_category,r.supply_date,r.quantity_liters===''?null:r.quantity_liters,r.original_value||null,r.match_status,old?old.revision+1:1];const offset=values.length;values.push(...row);placeholders.push(`(${row.map((_,i)=>'$'+(offset+i+1)).join(',')})`);result.inserted++;}await db.query(`INSERT INTO farmer_supply_history(${columns.join(',')}) VALUES ${placeholders.join(',')}`,values);}
+  for(let start=0;start<changes.length;start+=100){
+   const values=[],placeholders=[];
+   for(const r of changes.slice(start,start+100)){
+    const row=[batch.id,r.farmer_id,r.source_row,r.source_name,r.source_phone||null,r.normalized_phone,r.source_category,r.supply_date,r.quantity_liters===''?null:r.quantity_liters,r.original_value||null,r.match_status,r.old?r.old.revision+1:1],offset=values.length;
+    values.push(...row);placeholders.push(`(${row.map((_,i)=>'$'+(offset+i+1)).join(',')})`);
+   }
+   await db.query(`INSERT INTO farmer_supply_history(${columns.join(',')}) VALUES ${placeholders.join(',')}`,values);
+  }
   await db.query('COMMIT');return {...result,batch_id:batch.id,planned};
- }catch(e){await db.query('ROLLBACK');throw e;}
+ }catch(error){await db.query('ROLLBACK');throw error;}
 }
